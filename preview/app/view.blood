@@ -6,7 +6,8 @@ priv fn draw_folder(state: AppState, folder: TreeItem, mut view: web.View<Msg>) 
         let item = state.tree[i]
         if item.is_dir {
             let _ = view.open("details")
-            view.key("d:${item.path}")
+            // The browser remembers which folders are open, so keep repositories apart.
+            view.key("d:${state.current_id}:${item.path}")
             let _ = view.open("summary")
             view.on_click(Msg.OpenFolder(i))
             view.text(item.name.clone())

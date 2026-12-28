@@ -41,6 +41,7 @@ pub fn read_file(id: str, path: str) -> std.Result<Vec<u8>, str> needs { std.sys
         let entry = store.read_tree_path(commit.tree, path)?
         .Ok(store.read_blob(entry.oid)?)
     } catch {
+        git.Error.PathNotFound => .Err("$path is not in this commit."),
         std.sys.IoError { .. } => .Err("Could not access the local repository."),
         e => .Err(std.text.show(e)),
     }

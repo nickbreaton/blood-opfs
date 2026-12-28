@@ -45,8 +45,24 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
     state.status = ""
     close_file(mut state, mut cmds)
     scroll_tree_to_top(mut cmds)
-    state.tree = [TreeItem { name: "", path: "", is_dir: true }]
+    state.tree = []
+    reload_tree(mut state)
+}
+
+/// Reads the top level, then every folder that was already open.
+priv fn reload_tree(mut state: AppState) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut state.tree, [TreeItem { name: "", path: "", is_dir: true }])
     open_folder(mut state, 0u64)
+    // Parents always come before their children.
+    for folder in old {
+        if !folder.loaded { continue }
+        for i in 1..state.tree.len() {
+            if state.tree[i].is_dir && state.tree[i].path == folder.path {
+                open_folder(mut state, i)
+                break
+            }
+        }
+    }
 }
 
 /// Reads a folder's children the first time it opens. The top level is `tree[0]`.
@@ -80,7 +96,8 @@ priv fn open_history(mut state: AppState) {
     state.checkout_hash = ""
 }
 
-priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+/// Switches commits, keeping the open file and folders where they still exist.
+priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
     let repo_idx = current_index(state) ?? return
     let id = state.repos[repo_idx].id.clone()
     let result = match checkout(id, hash) {
@@ -94,7 +111,14 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
     let _ = save_repo_config(state.repos[repo_idx], true)
     state.history_open = false
     state.notice = ""
-    show_repo(mut state, id, mut cmds)
+    state.status = ""
+    reload_tree(mut state)
+    let path = state.active_path.clone()
+    if path.is_empty() { return }
+    let browse = state.browse
+    close_file(mut state, mut cmds)
+    show_file(mut state, path, mut cmds)
+    state.browse = browse
 }
 
 /// Removes the pending repository directory and falls back to the next saved repo.
