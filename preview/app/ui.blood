@@ -1,4 +1,4 @@
-/// Blood Web SPA for the repository preview. Runs in the dedicated OPFS worker, emits BWOP
+/// Blood Web SPA for the repository preview. Emits BWOP
 /// patches to `blood-dom.js`, and keeps all repository, selection and UI state in Blood.
 namespace viewer
 
@@ -56,7 +56,7 @@ pub enum RepoAction {
     Delete
 }
 
-/// Full SPA state, held by `web.IslandHost` for as long as the worker runs.
+/// Full SPA state, held by `web.IslandHost` for as long as the page is open.
 pub struct AppState {
     pub action: RepoAction = .None,
     /// Invalidate the memoized tree and preview together when their inputs change.
@@ -196,7 +196,7 @@ priv fn run_action(mut state: AppState, move action: RepoAction, mut cmds: web.C
 }
 
 /// Applies host replies (timers, media queries and hook events).
-pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http } {
+pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http, Page } {
     match event {
         .Port(port) => {
             if port.id == "historyDialog" && port.event == "cancel" {

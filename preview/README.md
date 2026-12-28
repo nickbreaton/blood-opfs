@@ -1,6 +1,6 @@
 # Browse a Git repository in OPFS
 
-This example clones a public repository in a worker and opens it with Blood's Git library. Refresh the page to reopen the same files from browser storage.
+This example clones a public repository in the browser and opens it with Blood's Git library. Refresh the page to reopen the same files from browser storage.
 
 Run these commands from this directory.
 
@@ -23,7 +23,7 @@ provide { opfs.Fs, Images, Http, Page } {
 
 Everything else asks only for `std.sys.Fs`. Swap `opfs.Fs` for `std.sys.MemFs` and the app works the same way, except that a refresh forgets your repositories.
 
-The loop calls `Page.next()` to wait for an event. That pauses Blood, not the browser, until the page sends one.
+The loop calls `Page.next()` to wait for an event. That pauses Blood, not the browser, until the page sends one. File access works the same way: Blood makes an ordinary call and pauses until the browser answers.
 
 ## Follow a file click
 
@@ -39,10 +39,15 @@ The loop calls `Page.next()` to wait for an event. That pauses Blood, not the br
 [clone.blood](app/clone.blood) schedules two steps so the browser can paint between them.
 
 - **Download** uses [http.blood](app/http.blood) to request ten levels of history from the default branch through the public CORS proxy. The server must support shallow Smart HTTP and SHA-1. Blood counts received bytes and stops downloads above 96 MiB. Blood Web's own `Cmds.fetch` decodes the whole reply as text, which would corrupt a binary pack, so the example streams bytes through a small `Http` service instead.
-- **Index** uses [pack.blood](app/pack.blood) to build the index required by the native Git reader. Blood saves the pack, index, refs and shallow boundaries, then opens the repository.
+- **Index** uses [pack.blood](app/pack.blood) to build the index required by the native Git reader. This is seconds of computation, so it calls `Page.let_page_update()` as it goes to let the page paint and scroll. Blood saves the pack, index, refs and shallow boundaries, then opens the repository.
 
 ## What runs in JavaScript?
 
-[worker.js](public/worker.js) imports the [OPFS runtime](../src/opfs.blood.js), exposes browser streams and Blob URLs to Blood, and passes events and patches across the worker boundary. The preview's extern services import those functions directly. [app.js](public/app.js) connects Blood Web's DOM host to the worker and handles browser features such as native dialogs, scrolling and image URL cleanup. Only a short URL crosses the image port.
+[app.js](public/app.js) mounts the module with the [OPFS runtime](../src/opfs.blood.js) and connects it to the page. It has two halves:
+
+- **DOM:** Blood Web's DOM host applies patches and reports events. The rest handles browser features such as native dialogs, scrolling and image URL cleanup.
+- **Functions Blood calls:** events, streaming downloads and Blob URLs. The preview's extern services import these directly.
+
+The views, messages and patches are standard Blood Web. The event loop is specific to this example. Blood Web's own `mountWasm` calls short exports instead, and only accepts modules without imports.
 
 The native [server](server/main.blood) serves static assets. It never opens a repository.

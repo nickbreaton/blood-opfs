@@ -1,517 +1,380 @@
+// Connects Blood's std.sys.Fs to the browser's Origin Private File System.
+// Every OPFS call is asynchronous. JSPI pauses Blood until each one finishes.
 const encoder = new TextEncoder(), decoder = new TextDecoder()
-const errors = {NotFoundError:-1, NotAllowedError:-2, SecurityError:-2,
-  InvalidModificationError:-7, NoModificationAllowedError:-8, TypeError:-6}
-const COPY_CHUNK = 1024*1024
-function fail(code) { throw Object.assign(new Error('OPFS'), {status:code}) }
-function inodeOf(key) {
-  let id = 2166136261
-  for (const byte of encoder.encode(key)) id = Math.imul(id^byte,16777619)
-  return BigInt(id>>>0)
-}
-function closeEntry(entry) {
-  try { entry.io.flush() } finally { entry.io.close() }
-}
-function writeChunks(io,data,at) {
-  let n = 0
-  while (n<data.length) {
-    const wrote = io.write(n===0 ? data : data.subarray(n),{at:at+n})
-    if (!wrote) fail(-9)
-    n += wrote
-  }
-  return n
-}
 
-class Session {
-  constructor(root, options={}) {
-    this.root = root
-    this.state = new Directory(root,true,options.maxOpenFiles??64)
-    this.closed = false
-  }
-  close() {
-    if (this.closed) return
-    this.closed = true
-    this.state.closeAll()
-  }
+// Negative results that opfs.blood turns into std.sys.IoKind.
+const NOT_FOUND = -1, DENIED = -2, EXISTS = -3, NOT_DIR = -4, IS_DIR = -5,
+  INVALID = -6, NOT_EMPTY = -7, WOULD_BLOCK = -8, OTHER = -9
+const DOM_ERRORS = {
+  NotFoundError: NOT_FOUND,
+  NotAllowedError: DENIED,
+  SecurityError: DENIED,
+  InvalidModificationError: NOT_EMPTY,
+  NoModificationAllowedError: WOULD_BLOCK,
+  TypeError: INVALID,
 }
+const statusOf = error => error.status ?? DOM_ERRORS[error.name] ?? OTHER
+function fail(status) { throw Object.assign(new Error('OPFS'), {status}) }
 
-export function openSession(root, options) {
-  return new Session(root,options)
-}
+// Flags sent by `handle` in opfs.blood.
+const READ = 1, WRITE = 2, CREATE = 4, EXCLUSIVE = 8, TRUNCATE = 16, APPEND = 32
 
-// OPFS imports use JSPI. Synchronous descriptor operations return directly;
-// path operations return Promises that suspend the WASM stack until resolved.
-export async function openInstance(module, root, options = {}) {
-  const session = root instanceof Session ? root : null
-  if (session && session.closed) throw Error('Session is closed')
-  if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
-    throw Error('The OPFS runtime requires WebAssembly JSPI (Chrome/Edge 137+, Firefox 153+, Safari 27+).')
-  const state = session ? session.state : new Directory(root, options.persist ?? false, options.maxOpenFiles ?? 64)
-  let api
-  const view = (p,n) => new Uint8Array(api.memory.buffer,p,n)
+/**
+ * Start a Blood module with `directory` as its `/`.
+ *
+ * Returns the module's exports. Each exported function returns a promise. Wait
+ * for one call to finish before starting the next.
+ */
+export async function mount(module, directory, imports = {}) {
+  if (!WebAssembly.Suspending || !WebAssembly.promising) {
+    throw new Error('This browser does not support WebAssembly JSPI.')
+  }
+  const files = new FileSystem(directory)
+  let memory
+  const bytes = (ptr, len) => new Uint8Array(memory.buffer, ptr, len)
   const env = {
-    opfs_request(o,on,p,pn,b,bn,fd,at,len) {
-      const op = decoder.decode(view(o,on))
-      state.read = state.bytes = null
-      if (fd) {
-        try {
-          const value = state.requestSync(op,view(b,bn),fd,Number(at),Number(len))
-          if (value !== null) return BigInt(value)
-        } catch (e) {
-          return BigInt(e.status ?? errors[e.name] ?? -9)
-        }
-      }
-      return state.request(op,decoder.decode(view(p,pn)),view(b,bn),fd,Number(at),Number(len))
-        .then(BigInt, e=>BigInt(e.status ?? errors[e.name] ?? -9))
+    ...imports,
+    opfs_request: new WebAssembly.Suspending(async (op, opLen, path, pathLen, data, dataLen, fd, at, len) => {
+      try {
+        return BigInt(await files.request(
+          decoder.decode(bytes(op, opLen)),
+          decoder.decode(bytes(path, pathLen)),
+          // Copy, because WebKit writes a view's whole buffer to the file.
+          bytes(data, dataLen).slice(), fd, Number(at), Number(len),
+        ))
+      } catch (error) { return BigInt(statusOf(error)) }
+    }),
+    opfs_take(ptr, len) {
+      bytes(ptr, len).set(files.output)
+      files.output = null
     },
-    opfs_take(p,n) {
-      const pending = state.read
-      state.read = null
-      if (pending) {
-        try {
-          if (n > 0) {
-            const got = pending.io.read(view(p,n),{at:pending.pos})
-            if (pending.d && pending.op==='next') pending.d.pos = pending.pos + got
-          }
-        } finally {
-          if (pending.closeAfter) state.closeTemporary(pending.entry)
-        }
-        return
-      }
-      if (n > 0) view(p,n).set(state.bytes)
-      state.bytes = null
+    opfs_meta(field) {
+      return field === 3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : files.meta[field]
     },
-    opfs_meta(i) { return i===3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : state.meta[i] }
   }
-  if (options.imports) Object.assign(env, options.imports)
-  env.opfs_request = new WebAssembly.Suspending(env.opfs_request)
-  api = new WebAssembly.Instance(module,{env}).exports
-  api.__wasm_call_ctors?.()
-  const wrappers = new WeakMap()
-  const invoke = (fn,...args) => {
-    let wrapped = wrappers.get(fn)
-    if (!wrapped) {
-      wrapped = WebAssembly.promising(fn)
-      wrappers.set(fn,wrapped)
-    }
-    return wrapped(...args)
-  }
-  const endRun = () => { if (session || state.persist) state.endRun(); else state.closeAll() }
-  const close = () => state.closeAll()
-  return { api, invoke, endRun, close }
+  const {exports} = await WebAssembly.instantiate(module, {env})
+  memory = exports.memory
+  exports.__wasm_call_ctors?.()
+  return Object.fromEntries(Object.entries(exports).map(([name, value]) =>
+    [name, typeof value === 'function' ? WebAssembly.promising(value) : value]))
 }
 
-// Mounts a fresh instance for one run. Session roots keep idle handles across calls;
-// stateless roots close every handle when the run finishes.
-export async function mount(module, root, run) {
-  let instance
-  try {
-    instance = await openInstance(module, root, { persist: root instanceof Session })
-    return await run(instance.api, instance.invoke)
-  } finally {
-    if (instance) instance.endRun()
+/**
+ * One file with open descriptors. OPFS publishes writes only when a stream
+ * closes, so `commit` closes it before anything reads the file.
+ */
+class OpenFile {
+  descriptors = 0
+  constructor(handle, size) {
+    this.handle = handle
+    this.size = size
+  }
+  async change(command, size) {
+    this.snapshot = null
+    this.writer ??= await this.handle.createWritable({keepExistingData: true})
+    await this.writer.write(command)
+    this.size = size
+  }
+  write(data, position) {
+    return this.change({type: 'write', position, data}, Math.max(this.size, position + data.length))
+  }
+  truncate(size) {
+    return this.change({type: 'truncate', size}, size)
+  }
+  async commit() {
+    const writer = this.writer
+    this.writer = null
+    await writer?.close()
+  }
+  async file() {
+    await this.commit()
+    return this.snapshot ??= await this.handle.getFile()
   }
 }
 
-class Directory {
-  constructor(root, persist=false, maxCached=64) {
-    this.root = root
-    this.persist = persist
-    this.maxCached = maxCached
-    this.files = new Map()
-    this.fds = new Map()
-    this.next = 10
-    this.clock = 0
-    this.read = null
-    this.bytes = null
+class FileSystem {
+  open = new Map() // normalized path -> OpenFile
+  descriptors = new Map() // number -> {key, file, flags, position}
+  nextDescriptor = 10
+  output = null // bytes waiting for opfs_take
+  meta = [0n, 0n, 0n] // is directory, modified time in ns, inode
+
+  constructor(root) { this.root = root }
+
+  request(op, path, data, fd, at, len) {
+    if (!Number.isSafeInteger(at) || !Number.isSafeInteger(len)) fail(INVALID)
+    return fd ? this.descriptorRequest(op, data, fd, at, len) : this.pathRequest(op, path, data, at)
   }
-  touch(entry) {
-    entry.lastUsed = ++this.clock
-    return entry
+
+  reply(data) {
+    this.output = data
+    return data.length
   }
-  addEntry(entry) {
-    this.files.set(entry.key,entry)
-    this.touch(entry)
-    this.trimCache(entry)
-    return entry
-  }
-  trimCache(keep) {
-    if (!this.persist || this.files.size <= this.maxCached) return
-    const idle = [...this.files.values()].filter(e=>e.refs===0 && e!==keep).sort((a,b)=>a.lastUsed-b.lastUsed)
-    while (this.files.size > this.maxCached && idle.length) {
-      const entry = idle.shift()
-      try { closeEntry(entry) } catch {}
-      if (this.files.get(entry.key)===entry) this.files.delete(entry.key)
+
+  // Requests on an open file.
+  async descriptorRequest(op, data, fd, at, len) {
+    const descriptor = this.descriptors.get(fd) ?? fail(INVALID)
+    const {key, file, flags} = descriptor
+    const slice = async (start, end) => this.reply(await contents((await file.file()).slice(start, end)))
+    switch (op) {
+      case 'close':
+        this.descriptors.delete(fd)
+        if (--file.descriptors === 0) this.open.delete(key)
+        await file.commit()
+        return 0
+      case 'stat': return this.stat(key, await file.file())
+      case 'sync': await file.commit(); return 0
+      case 'read': // the whole file
+        if (!(flags & READ)) fail(DENIED)
+        return slice(0)
+      case 'at': // len bytes at an offset
+        if (!(flags & READ)) fail(DENIED)
+        return slice(at, at + len)
+      case 'next': { // len bytes at the descriptor's position
+        if (!(flags & READ)) fail(DENIED)
+        const n = await slice(descriptor.position, descriptor.position + len)
+        descriptor.position += n
+        return n
+      }
+      case 'put': // write at the descriptor's position
+        if (!(flags & WRITE)) fail(DENIED)
+        if (flags & APPEND) descriptor.position = file.size
+        await file.write(data, descriptor.position)
+        descriptor.position += data.length
+        return data.length
+      case 'patch': // write at an offset
+        if (!(flags & WRITE)) fail(DENIED)
+        if (flags & APPEND) fail(INVALID)
+        await file.write(data, at)
+        return data.length
+      case 'truncate':
+        if (!(flags & WRITE)) fail(DENIED)
+        await file.truncate(at)
+        return 0
+      default: fail(INVALID)
     }
   }
-  evict(key) {
-    const entry = this.files.get(key)
-    if (!entry || entry.refs > 0) return
-    try { closeEntry(entry) } finally { if (this.files.get(key)===entry) this.files.delete(key) }
-  }
-  evictTree(prefix) {
-    for (const key of [...this.files.keys()]) {
-      if (key===prefix || key.startsWith(prefix+'/')) this.evict(key)
+
+  // Requests on a path.
+  async pathRequest(op, path, data, at) {
+    if (op === 'resolve') return this.reply(encoder.encode(await this.resolve(path)))
+    if (op === 'mkdirs') return this.makeDirectories(path)
+    if (op === 'tree') return this.removeTree(path)
+
+    const {parent, name, key} = await this.locate(path)
+    switch (op) {
+      case 'stat': {
+        const entry = name ? await find(parent, name) : parent
+        if (entry.kind === 'directory') return this.stat(key, null)
+        return this.stat(key, await this.read(key, entry))
+      }
+      case 'syncdir':
+        if (name) await directory(parent, name)
+        return 0
+      case 'list': {
+        const names = []
+        const target = name ? await directory(parent, name) : parent
+        for await (const [child, entry] of target.entries()) names.push([child, entry.kind === 'file' ? 'f' : 'd'])
+        names.sort(([a], [b]) => a < b ? -1 : 1)
+        return this.reply(encoder.encode(names.map(([child, kind]) => kind + child).join('\0')))
+      }
+    }
+
+    if (!name) fail(IS_DIR)
+    switch (op) {
+      case 'read':
+        return this.reply(await contents(await this.read(key, await regular(parent, name))))
+      case 'write':
+        await this.replace(key, await regular(parent, name, true), data)
+        return 0
+      case 'open': return this.openFile(parent, name, key, at)
+      case 'mkdir':
+        if (await exists(parent, name)) fail(EXISTS)
+        await directory(parent, name, true)
+        return 0
+      case 'remove':
+        this.requireClosed(key)
+        await parent.removeEntry(name)
+        return 0
+      case 'copy': {
+        const source = await find(parent, name)
+        const target = await this.locate(decoder.decode(data))
+        if (!target.name || source.kind === 'directory') fail(IS_DIR)
+        if (key === target.key) fail(INVALID)
+        if (at && await exists(target.parent, target.name)) fail(EXISTS)
+        return this.copyFile(source, key, target)
+      }
+      case 'rename': return this.rename(parent, name, key, await this.locate(decoder.decode(data)))
+      default: fail(INVALID)
     }
   }
-  releaseEntry(entry) {
-    entry.refs--
-    if (entry.refs > 0) return
-    entry.refs = 0
-    if (this.persist) {
-      entry.io.flush()
-      this.touch(entry)
-      this.trimCache(entry)
-    } else {
-      try { closeEntry(entry) } finally { if (this.files.get(entry.key)===entry) this.files.delete(entry.key) }
+
+  async openFile(parent, name, key, flags) {
+    if ((flags & EXCLUSIVE) && await exists(parent, name)) fail(EXISTS)
+    let file = this.open.get(key)
+    if (!file) {
+      const handle = await regular(parent, name, !!(flags & CREATE))
+      file = new OpenFile(handle, (await handle.getFile()).size)
+    }
+    if (flags & TRUNCATE) await file.truncate(0)
+    this.open.set(key, file)
+    file.descriptors++
+    this.descriptors.set(this.nextDescriptor, {key, file, flags, position: 0})
+    return this.nextDescriptor++
+  }
+
+  // The current File for a path, including writes made through a descriptor.
+  read(key, handle) {
+    return this.open.get(key)?.file() ?? handle.getFile()
+  }
+
+  // Replace a whole file. A failed write leaves the old contents in place.
+  async replace(key, handle, data) {
+    const open = this.open.get(key)
+    await open?.commit()
+    const writer = await handle.createWritable()
+    try {
+      await writer.write(data)
+      await writer.close()
+    } catch (error) {
+      await writer.abort().catch(() => {})
+      throw error
+    }
+    if (open) {
+      open.snapshot = null
+      open.size = (await open.file()).size
     }
   }
-  closeFd(fd,d) {
-    this.fds.delete(fd)
-    this.releaseEntry(d.entry)
+
+  async copyFile(source, key, target) {
+    const file = await this.read(key, source)
+    await this.replace(target.key, await regular(target.parent, target.name, true), file)
+    return file.size
   }
-  closeTemporary(entry) {
-    try { closeEntry(entry) } finally { if (this.files.get(entry.key)===entry) this.files.delete(entry.key) }
-  }
-  endRun() {
-    const fds = [...this.fds.values()]
-    this.fds.clear()
-    for (const d of fds) {
-      try { this.releaseEntry(d.entry) } catch {}
+
+  async copyDirectory(source, target) {
+    const parent = await directory(target.parent, target.name, true)
+    for await (const [name, entry] of source.entries()) {
+      const child = {parent, name, key: `${target.key}/${name}`}
+      if (entry.kind === 'directory') await this.copyDirectory(entry, child)
+      else await this.copyFile(entry, null, child)
     }
-    this.next = 10
-    this.read = this.bytes = null
   }
-  closeAll() {
-    this.fds.clear()
-    this.read = this.bytes = null
-    for (const entry of this.files.values()) {
-      try { closeEntry(entry) } catch {}
+
+  async rename(parent, name, key, target) {
+    const source = await find(parent, name)
+    if (!target.name) fail(IS_DIR)
+    if (key === target.key) return 0
+    if (target.key.startsWith(key + '/')) fail(INVALID)
+    this.requireClosed(key)
+    const replacing = await exists(target.parent, target.name)
+    if (replacing && source.kind === 'directory') fail(EXISTS)
+    if (!replacing && source.move) {
+      await source.move(target.parent, target.name)
+      return 0
     }
-    this.files.clear()
-    this.next = 10
+    if (source.kind === 'directory') await this.copyDirectory(source, target)
+    else await this.copyFile(source, key, target)
+    await parent.removeEntry(name, {recursive: true})
+    return 0
   }
-  async locate(path, parents=false) {
-    if (!path || path.includes('\0')) fail(-6)
+
+  async removeTree(path) {
+    try {
+      const {parent, name, key} = await this.locate(path)
+      if (!name) fail(IS_DIR)
+      this.requireClosed(key)
+      await parent.removeEntry(name, {recursive: true})
+    } catch (error) {
+      if (statusOf(error) !== NOT_FOUND) throw error
+    }
+    return 0
+  }
+
+  async makeDirectories(path) {
+    try {
+      const {parent, name} = await this.locate(path, true)
+      if (name) await directory(parent, name, true)
+    } catch (error) {
+      if (statusOf(error) === NOT_DIR) fail(EXISTS)
+      throw error
+    }
+    return 0
+  }
+
+  // A file cannot be moved or removed while Blood has it open.
+  requireClosed(key) {
+    for (const path of this.open.keys()) {
+      if (path === key || path.startsWith(key + '/')) fail(WOULD_BLOCK)
+    }
+  }
+
+  // `file` is null for a directory.
+  stat(key, file) {
+    // OPFS has no inodes, so hash the path (FNV-1a).
+    let inode = 2166136261
+    for (const byte of encoder.encode(key)) inode = Math.imul(inode ^ byte, 16777619)
+    this.meta = [file ? 0n : 1n, BigInt(file?.lastModified ?? 0) * 1000000n, BigInt(inode >>> 0)]
+    return file?.size ?? 0
+  }
+
+  // Find a path's parent directory. The path itself may not exist yet.
+  async locate(path, create = false) {
+    if (!path || path.includes('\0')) fail(INVALID)
     const parts = []
     for (const part of path.split('/')) {
-      if (!part || part==='.') continue
-      if (part==='..') { if (!parts.pop()) fail(-2) }
-      else parts.push(part)
+      if (!part || part === '.') continue
+      if (part !== '..') parts.push(part)
+      else if (!parts.pop()) fail(DENIED)
     }
     const key = parts.join('/'), name = parts.pop()
-    let dir = this.root
-    for (const part of parts) dir = await directory(dir,part,parents)
-    return {dir,name,key}
+    let parent = this.root
+    for (const part of parts) parent = await directory(parent, part, create)
+    return {parent, name, key}
   }
+
+  // Normalize a path against what exists. Missing names are allowed at the end.
   async resolve(path) {
-    if (!path || path.includes('\0')) fail(-1)
-    const parts = [], dirs = [this.root]
-    let exists = true, isDir = true
+    if (!path || path.includes('\0')) fail(NOT_FOUND)
+    const parts = [], parents = []
+    let current = this.root // null once a name is missing
     for (const part of path.split('/')) {
-      if (!part || part==='.') continue
-      if (part==='..') {
-        if (!exists) fail(-1)
-        if (!isDir) fail(-4)
-        if (parts.length) { parts.pop(); dirs.pop() }
+      if (!part || part === '.') continue
+      if (current?.kind === 'file') fail(NOT_DIR)
+      if (part === '..') {
+        if (!current) fail(NOT_FOUND)
+        if (parts.pop()) current = parents.pop()
         continue
       }
-      if (exists && isDir) {
-        let handle = null
-        try { handle = await lookup(dirs[dirs.length-1],part) }
-        catch (e) { if (e.name!=='NotFoundError') throw e }
-        parts.push(part)
-        if (!handle) { exists = false; isDir = false; continue }
-        if (handle.kind==='directory') { dirs.push(handle); exists = true; isDir = true }
-        else { exists = true; isDir = false }
-      } else {
-        if (exists) fail(-4)
-        parts.push(part)
+      parents.push(current)
+      parts.push(part)
+      if (!current) continue
+      try { current = await find(current, part) }
+      catch (error) {
+        if (statusOf(error) !== NOT_FOUND) throw error
+        current = null
       }
     }
-    const leaf = path.split('/').filter(s=>s.length>0).pop()
-    if (exists && !isDir && (leaf==='.' || path.endsWith('/'))) fail(-4)
-    return '/'+parts.join('/')
-  }
-  writeFd(d,data,op,at) {
-    const {entry,flags} = d, {io} = entry
-    if (!(flags&2)) fail(-2)
-    if (op==='patch' && (flags&32)) fail(-6)
-    if (op==='patch' && !Number.isSafeInteger(at+data.length)) fail(-6)
-    const pos = op==='patch' ? at : flags&32 ? io.getSize() : d.pos
-    const n = writeChunks(io,data,pos)
-    if (op==='put') d.pos = pos+n
-    entry.modified = undefined
-    this.touch(entry)
-    return n
-  }
-  readPlan(d,op,at,len) {
-    if (!(d.flags&1)) fail(-2)
-    const {entry} = d
-    const size = entry.io.getSize()
-    const pos = op==='next' ? d.pos : op==='read' ? 0 : at
-    const n = op==='read' ? size : Math.min(len,Math.max(0,size-pos))
-    return {d,entry,io:entry.io,op,pos,n}
-  }
-  requestSync(op,data,fd,at,len) {
-    if (!Number.isSafeInteger(at) || !Number.isSafeInteger(len)) fail(-6)
-    if (!fd) return null
-    const d = this.fds.get(fd)
-    if (!d) return null
-    const {entry,flags} = d, {io} = entry
-    switch (op) {
-      case 'close': this.closeFd(fd,d); return 0
-      case 'stat':
-        if (entry.modified === undefined) return null
-        this.meta = [0n,entry.modified,entry.id]
-        return io.getSize()
-      case 'sync': io.flush(); return 0
-      case 'truncate':
-        if (!(flags&2)) fail(-2)
-        io.truncate(at)
-        entry.modified = undefined
-        return 0
-      case 'patch': case 'put': return this.writeFd(d,data,op,at)
-      case 'read': case 'next': case 'at': {
-        const pending = this.readPlan(d,op,at,len)
-        this.read = pending
-        return pending.n
-      }
-      default: return null
-    }
-  }
-  async request(op,path,data,fd,at,len) {
-    if (!Number.isSafeInteger(at) || !Number.isSafeInteger(len)) fail(-6)
-    if (fd) {
-      const d = this.fds.get(fd)
-      if (!d) fail(-6)
-      const {entry,flags} = d, {io,key} = entry
-      switch (op) {
-        case 'close': this.closeFd(fd,d); return 0
-        case 'stat': return this.stat(key,entry.file,io,entry)
-        case 'sync': io.flush(); return 0
-        case 'truncate':
-          if (!(flags&2)) fail(-2)
-          io.truncate(at)
-          entry.modified = undefined
-          return 0
-        case 'patch': case 'put': return this.writeFd(d,data,op,at)
-        case 'read': case 'next': case 'at': {
-          if (!(flags&1)) fail(-2)
-          const pos = op==='next' ? d.pos : at
-          const n = this.readIntoBuffer(io,pos,op==='read' ? io.getSize() : len)
-          if (op==='next') d.pos += n
-          return n
-        }
-        default: fail(-6)
-      }
-    }
-    if (op==='resolve') {
-      this.bytes = encoder.encode(await this.resolve(path))
-      return this.bytes.length
-    }
-    let target
-    try { target = await this.locate(path,op==='mkdirs') }
-    catch (e) {
-      if (op==='tree' && (e.status===-1 || e.name==='NotFoundError')) return 0
-      if (op==='mkdirs' && e.status===-4) fail(-3)
-      throw e
-    }
-    const {dir,name,key} = target
-    const open = this.files.get(key)
-    if (op==='list' || op==='syncdir' || op==='mkdirs') {
-      let sub
-      try { sub = name ? await directory(dir,name,op==='mkdirs') : dir }
-      catch (e) { if (op==='mkdirs' && e.status===-4) fail(-3); throw e }
-      if (op!=='list') return 0
-      const rows = []
-      for await (const [leaf,h] of sub.entries()) rows.push((h.kind==='file'?'f':'d')+leaf)
-      rows.sort((a,b)=>a===b?0:a.slice(1)<b.slice(1)?-1:1)
-      this.bytes = encoder.encode(rows.join('\0'))
-      return this.bytes.length
-    }
-    if (op==='stat') {
-      const h = name ? await lookup(dir,name) : dir
-      return this.stat(key,h,open?.io,open)
-    }
-    if (!name) fail(-5)
-    if (op==='mkdir') {
-      if (await exists(dir,name)) fail(-3)
-      await directory(dir,name,true)
-      return 0
-    }
-    if (op==='remove' || op==='tree') {
-      this.evictTree(key)
-      try { await dir.removeEntry(name,{recursive:op==='tree'}) }
-      catch (e) { if (op==='tree' && e.name==='NotFoundError') return 0; throw e }
-      this.evictTree(key)
-      return 0
-    }
-    if (op==='rename' || op==='copy') {
-      const source = await lookup(dir,name)
-      const target = await this.locate(decoder.decode(data))
-      if (!target.name) fail(-5)
-      if (op==='copy' && key===target.key) fail(-6)
-      if (op==='rename' && key===target.key) return 0
-      if (op==='copy' && source.kind!=='file') fail(-5)
-      if (op==='copy' && at && await exists(target.dir,target.name)) fail(-3)
-      if (op==='rename' && target.key.startsWith(key+'/')) fail(-6)
-      if (op==='rename') this.evictTree(key)
-      if (op==='rename') {
-        if (await exists(target.dir,target.name)) {
-          if (source.kind!=='file') fail(-3)
-          const file = await regular(target.dir,target.name,true)
-          await this.copyFileTo(source,key,file,target.key)
-          await dir.removeEntry(name)
-          return 0
-        }
-        if (source.move) { await source.move(target.dir,target.name); return 0 }
-        if (source.kind==='file') {
-          const file = await regular(target.dir,target.name,true)
-          await this.copyFileTo(source,key,file,target.key)
-          await dir.removeEntry(name)
-          return 0
-        }
-        await this.copyDir(source,target.dir,target.name,key,target.key)
-        await dir.removeEntry(name,{recursive:true})
-        return 0
-      }
-      const file = await regular(target.dir,target.name,true)
-      return await this.copyFileTo(source,key,file,target.key)
-    }
-    if (op==='open') {
-      if ((at&8) && await exists(dir,name)) fail(-3)
-      let entry = open
-      if (!entry) {
-        const file = await regular(dir,name,!!(at&4))
-        entry = this.addEntry({file,key,io:await file.createSyncAccessHandle(),refs:0,id:inodeOf(key),modified:undefined,lastUsed:0})
-      }
-      this.touch(entry)
-      if (at&16) {
-        entry.io.truncate(0)
-        entry.modified = undefined
-      }
-      entry.refs++
-      this.fds.set(++this.next,{entry,flags:at,pos:0})
-      return this.next
-    }
-    if (op==='write') {
-      const cached = this.files.get(key)
-      if (cached) {
-        if (cached.refs > 0) fail(-8)
-        cached.io.truncate(0)
-        writeChunks(cached.io,data,0)
-        cached.io.flush()
-        cached.modified = undefined
-        this.touch(cached)
-        return 0
-      }
-      await replaceFile(await regular(dir,name,true),data)
-      return 0
-    }
-    if (op!=='read') fail(-6)
-    let entry = open, closeAfter = false
-    if (!entry) {
-      const file = await regular(dir,name,false)
-      entry = this.addEntry({file,key,io:await file.createSyncAccessHandle(),refs:0,id:inodeOf(key),modified:undefined,lastUsed:0})
-      closeAfter = !this.persist
-    } else this.touch(entry)
-    const n = entry.io.getSize()
-    this.read = {entry,io:entry.io,op:'read',pos:0,n,closeAfter}
-    return n
-  }
-  readIntoBuffer(io,at,len) {
-    const buf = new Uint8Array(Math.min(len,Math.max(0,io.getSize()-at)))
-    const n = buf.length ? io.read(buf,{at}) : 0
-    this.bytes = buf.subarray(0,n)
-    return n
-  }
-  async stat(key,h,io,entry) {
-    const isDir = h.kind==='directory'
-    const file = isDir ? null : await h.getFile()
-    const modified = BigInt(file?.lastModified??0)*1000000n
-    if (entry) {
-      entry.modified = modified
-      this.touch(entry)
-    }
-    this.meta = [isDir?1n:0n,modified,entry?.id??inodeOf(key)]
-    return io ? io.getSize() : file?.size??0
-  }
-  async copyFileTo(source,sourceKey,targetFile,targetKey) {
-    const sourceOpen = this.files.get(sourceKey)
-    if (sourceOpen) this.touch(sourceOpen)
-    const sourceHandle = sourceOpen ? null : await source.createSyncAccessHandle()
-    const sourceIo = sourceOpen ? sourceOpen.io : sourceHandle
-    const targetOpen = this.files.get(targetKey)
-    if (targetOpen) this.touch(targetOpen)
-    let targetHandle = null
-    try {
-      if (!targetOpen) targetHandle = await targetFile.createSyncAccessHandle()
-      const targetIo = targetOpen ? targetOpen.io : targetHandle
-      const size = sourceIo.getSize()
-      let at = 0
-      while (at<size) {
-        const buf = new Uint8Array(Math.min(COPY_CHUNK,size-at))
-        const got = sourceIo.read(buf,{at})
-        if (!got) break
-        let off = 0
-        while (off<got) {
-          const chunk = off===0 && got===buf.length ? buf : buf.subarray(off,got)
-          const wrote = targetIo.write(chunk,{at:at+off})
-          if (!wrote) fail(-9)
-          off += wrote
-        }
-        at += got
-      }
-      targetIo.truncate(at)
-      targetIo.flush()
-      if (targetOpen) {
-        targetOpen.modified = undefined
-        this.touch(targetOpen)
-      }
-      return at
-    } finally {
-      try { if (targetHandle) targetHandle.close() } finally { if (sourceHandle) sourceHandle.close() }
-    }
-  }
-  async copyDir(source,parent,name,sourcePrefix,targetPrefix) {
-    const dest = await directory(parent,name,true)
-    for await (const [leaf,h] of source.entries()) {
-      const srcKey = sourcePrefix ? sourcePrefix+'/'+leaf : leaf
-      const dstKey = targetPrefix ? targetPrefix+'/'+leaf : leaf
-      if (h.kind==='file') {
-        const file = await regular(dest,leaf,true)
-        await this.copyFileTo(h,srcKey,file,dstKey)
-      } else await this.copyDir(h,dest,leaf,srcKey,dstKey)
-    }
+    if (current?.kind === 'file' && /\/\.?$/.test(path)) fail(NOT_DIR)
+    return '/' + parts.join('/')
   }
 }
 
-async function directory(dir,name,create) {
-  try { return await dir.getDirectoryHandle(name,{create}) }
-  catch(e) { if (e.name==='TypeMismatchError') fail(-4); throw e }
+const contents = async blob => new Uint8Array(await blob.arrayBuffer())
+
+async function directory(parent, name, create = false) {
+  try { return await parent.getDirectoryHandle(name, {create}) }
+  catch (error) { if (error.name === 'TypeMismatchError') fail(NOT_DIR); throw error }
 }
-async function regular(dir,name,create) {
-  try { return await dir.getFileHandle(name,{create}) }
-  catch(e) { if (e.name==='TypeMismatchError') fail(-5); throw e }
+async function regular(parent, name, create = false) {
+  try { return await parent.getFileHandle(name, {create}) }
+  catch (error) { if (error.name === 'TypeMismatchError') fail(IS_DIR); throw error }
 }
-async function lookup(dir,name) {
-  try { return await dir.getFileHandle(name) }
-  catch(e) { if (e.name==='TypeMismatchError') return dir.getDirectoryHandle(name); throw e }
+async function find(parent, name) {
+  try { return await parent.getFileHandle(name) }
+  catch (error) { if (error.name === 'TypeMismatchError') return parent.getDirectoryHandle(name); throw error }
 }
-async function exists(dir,name) {
-  try { await lookup(dir,name); return true }
-  catch(e) { if (e.name==='NotFoundError') return false; throw e }
-}
-export async function replaceFile(file, bytes) {
-  const handle = await file.createSyncAccessHandle()
-  try {
-    let at = 0
-    while (at < bytes.length) {
-      const n = handle.write(at===0 ? bytes : bytes.subarray(at),{at})
-      if (!n) throw Error('Incomplete OPFS write')
-      at += n
-    }
-    handle.truncate(at)
-    handle.flush()
-  } finally { handle.close() }
+async function exists(parent, name) {
+  try { await find(parent, name); return true }
+  catch (error) { if (statusOf(error) === NOT_FOUND) return false; throw error }
 }

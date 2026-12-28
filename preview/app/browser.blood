@@ -13,7 +13,7 @@ priv shareable extern service Images {
     fn create_url(bytes: [u8], mime: [u8], mut out: [u8]) -> i64 = "view_image_url"
 }
 
-/// Only the short URL crosses the Blood Web port. The worker copies the
+/// Only the short URL crosses the Blood Web port. The page copies the
 /// file into a Blob before the borrowed Git buffer goes out of scope.
 priv fn image_url(bytes: [u8], mime: str) -> str needs { Images } {
     let out = std.bytes.Bytes.new()

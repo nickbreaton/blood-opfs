@@ -61,7 +61,7 @@ priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds
 const CLONE_DEPTH: u64 = 10u64
 
 /// Yield between download and indexing so each stage can paint.
-priv fn resume_work(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Http } {
+priv fn resume_work(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Http, Page } {
     let work = std.mem.replace(mut state.work, Work.Idle)
     match work {
         .Idle => (),
@@ -79,7 +79,7 @@ priv fn resume_work(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images
     }
 }
 
-priv fn install_clone(mut state: AppState, id: str, url: str, pack: DownloadedPack, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn install_clone(mut state: AppState, id: str, url: str, pack: DownloadedPack, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Page } {
     let outcome = finish_clone(id, pack)
     let result = match outcome {
         .Ok(value) => value,

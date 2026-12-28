@@ -4,11 +4,11 @@ This library lets Blood WebAssembly apps use the browser's Origin Private File S
 
 ## Getting started
 
-This example counts visits in a file. It has three parts: a Blood function that reads and writes the file, a worker that runs it, and a page that shows the result.
+This example counts visits in a file. It has two parts: a Blood function that reads and writes the file, and a page that runs it and shows the result.
 
 1. **Add the dependency**
 
-   In `package.blood`, add `opfs` and export the function the worker will call. Replace OWNER, REPO and COMMIT with the repository owner, name and full commit SHA.
+   In `package.blood`, add `opfs` and export the function the page will call. Replace OWNER, REPO and COMMIT with the repository owner, name and full commit SHA.
 
    ```blood
    Package {
@@ -47,27 +47,21 @@ This example counts visits in a file. It has three parts: a Blood function that 
    }
    ```
 
-3. **Run it in a worker**
+3. **Run it on the page**
 
-   OPFS access needs a dedicated worker. In `public/worker.js`, `mount` connects your WebAssembly module to a directory, which Blood sees as `/`. Call exported functions through `invoke`, one at a time, because file operations can pause while the browser responds.
-
-   ```js
-   import { mount } from './opfs.blood.js'
-
-   const module = await WebAssembly.compileStreaming(fetch('app.wasm'))
-   const root = await navigator.storage.getDirectory()
-
-   postMessage(await mount(module, root, (api, invoke) => invoke(api.count_visit)))
-   ```
-
-   In `public/index.html`, start the worker and show its result:
+   In `public/index.html`, `mount` connects your WebAssembly module to a directory, which Blood sees as `/`. It returns your exported functions. Each one returns a promise, because Blood pauses while the browser reads and writes files. Wait for one call to finish before starting the next.
 
    ```html
    <!doctype html>
    <p>Visits: <span id="count"></span></p>
    <script type="module">
-     const worker = new Worker('worker.js', { type: 'module' })
-     worker.onmessage = e => count.textContent = e.data
+     import { mount } from './opfs.blood.js'
+
+     const module = await WebAssembly.compileStreaming(fetch('app.wasm'))
+     const root = await navigator.storage.getDirectory()
+
+     const app = await mount(module, root)
+     count.textContent = await app.count_visit()
    </script>
    ```
 

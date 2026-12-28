@@ -9,7 +9,7 @@ const SHA1_BYTES: u64 = 20u64
 const OBJ_OFS_DELTA: u8 = 6u8
 const OBJ_REF_DELTA: u8 = 7u8
 
-pub fn import_repo_pack(base: str, tip: str, pack: [u8]) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+pub fn import_repo_pack(base: str, tip: str, pack: [u8]) needs { std.sys.Fs, Page } fails { git.Error, std.sys.IoError } {
     let index = build_pack_index(pack)?
     let id = git.Oid.parse(tip)?
     let pack_dir = "$base/objects/pack"
@@ -36,7 +36,7 @@ priv fn sha1_digest(data: [u8]) -> [u8; 20] {
     hash.finish()
 }
 
-priv fn build_pack_index(pack: [u8]) -> Vec<u8> fails { git.Error } {
+priv fn build_pack_index(pack: [u8]) -> Vec<u8> needs { Page } fails { git.Error } {
     let count = git.pack.validate_pack_header(.Sha1, pack, pack.len)?
     let pack_end = pack.len - SHA1_BYTES
 
@@ -57,6 +57,7 @@ priv fn build_pack_index(pack: [u8]) -> Vec<u8> fails { git.Error } {
     let scratch = std.compress.deflate.InflateScratch.new()
 
     for object_index in 0..count.to_u64() {
+        Page.let_page_update()
         let entry_start = cursor
         if cursor >= pack_end { fail .BadPack { at: cursor } }
         if entry_start > MAX_U32_OFFSET { fail .ObjectTooLarge { size: entry_start } }

@@ -10,9 +10,8 @@ priv layer StaticFiles(public_dir: str): http.App needs { std.sys.Fs } {
         routes.add(.Get, "/", 0u32)?
         routes.add(.Get, "/app.js", 1u32)?
         routes.add(.Get, "/app.wasm", 2u32)?
-        routes.add(.Get, "/worker.js", 3u32)?
-        routes.add(.Get, "/blood-dom.js", 4u32)?
-        routes.add(.Get, "/opfs.blood.js", 5u32)?
+        routes.add(.Get, "/blood-dom.js", 3u32)?
+        routes.add(.Get, "/opfs.blood.js", 4u32)?
     }
 
     fn handle(mut request: http.Request) -> http.Response {
@@ -21,9 +20,8 @@ priv layer StaticFiles(public_dir: str): http.App needs { std.sys.Fs } {
             0u32 => serve_file(public_dir, "index.html", "text/html; charset=utf-8"),
             1u32 => serve_file(public_dir, "app.js", "text/javascript; charset=utf-8"),
             2u32 => serve_file(public_dir, "app.wasm", "application/wasm"),
-            3u32 => serve_file(public_dir, "worker.js", "text/javascript; charset=utf-8"),
-            4u32 => serve_file(public_dir, "blood-dom.js", "text/javascript; charset=utf-8"),
-            5u32 => serve_file(public_dir, "opfs.blood.js", "text/javascript; charset=utf-8"),
+            3u32 => serve_file(public_dir, "blood-dom.js", "text/javascript; charset=utf-8"),
+            4u32 => serve_file(public_dir, "opfs.blood.js", "text/javascript; charset=utf-8"),
             _ => http.Response.status(404u16),
         }
     }

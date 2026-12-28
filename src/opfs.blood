@@ -6,7 +6,7 @@ priv shareable extern service Host {
     /// data holds write bytes or a destination path. fd selects an open file.
     /// at holds flags, offset or truncate size. len limits reads.
     fn request(op: [u8], path: [u8], data: [u8], fd: i32, at: u64, len: u64) -> i64 = "opfs_request"
-    /// Copy the pending request's output into caller-owned storage.
+    /// Copy the finished request's output into caller-owned storage.
     fn take(mut data: [u8]) = "opfs_take"
     /// Fields are kind (0), modification time in ns (1), inode (2) and nonce (3).
     fn meta(field: i32) -> i64 = "opfs_meta"

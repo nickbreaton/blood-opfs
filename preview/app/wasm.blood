@@ -1,8 +1,8 @@
-/// The program the worker runs. This is where the example chooses its filesystem.
+/// The program the page runs. This is where the example chooses its filesystem.
 namespace viewer
 
-/// The page on the other side of the worker. `next` pauses Blood until the page
-/// sends an event, then returns the size of its payload.
+/// The browser page. `next` pauses Blood until the page sends an event, then
+/// returns the size of its payload.
 priv shareable extern service Page {
     fn next() -> i64 = "view_next_event"
     /// 0 for a DOM event, otherwise the kind of Blood Web host notification.
@@ -11,6 +11,8 @@ priv shareable extern service Page {
     fn id() -> u32 = "view_event_id"
     fn take(mut payload: [u8]) = "view_event_take"
     fn patch(bytes: [u8]) = "view_patch"
+    /// Call this in long loops so the page can paint and scroll.
+    fn let_page_update() = "view_let_page_update"
 }
 
 /// Runs for as long as the page is open, so every event shares one filesystem.

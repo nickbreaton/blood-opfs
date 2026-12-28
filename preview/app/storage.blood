@@ -132,7 +132,7 @@ priv fn write_shallow_file(id: str, oids: Vec<str>) -> bool needs { std.sys.Fs }
 }
 
 /// The caller owns a new directory and removes it on any clone failure.
-pub fn finish_clone(id: str, download: DownloadedPack) -> std.Result<GitSnapshot, str> needs { std.sys.Fs } {
+pub fn finish_clone(id: str, download: DownloadedPack) -> std.Result<GitSnapshot, str> needs { std.sys.Fs, Page } {
     let base = "$id/git"
     let tip = download.tip.clone()
     let branch = download.branch.clone()
