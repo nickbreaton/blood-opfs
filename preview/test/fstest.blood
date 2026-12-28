@@ -9,7 +9,7 @@ priv fn err(mut out: [u8], msg: str, code: i32) -> i32 {
 
 @export("view_fs_basic")
 pub fn fs_basic(mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         let r = basic(mut out)
         if r != 0 { return r }
         basic_errors(mut out)
@@ -97,7 +97,7 @@ priv fn basic_errors(mut out: [u8]) -> i32 needs { std.sys.Fs } {
 
 @export("view_fs_fds")
 pub fn fs_fds(mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         fd_tests(mut out)
     }
 }
@@ -158,7 +158,7 @@ priv fn fd_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
 
 @export("view_fs_modes")
 pub fn fs_modes(mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         mode_tests(mut out)
     }
 }
@@ -229,7 +229,7 @@ priv fn mode_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
 
 @export("view_fs_mutations")
 pub fn fs_mutations(mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         mutation_tests(mut out)
     }
 }
@@ -299,7 +299,7 @@ priv fn mutation_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
 
 @export("view_fs_cache")
 pub fn fs_cache(mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         cache_step(mut out)
     }
 }

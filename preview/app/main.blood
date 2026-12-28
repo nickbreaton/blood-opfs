@@ -85,7 +85,7 @@ priv fn run(action: str, arg: str, pack: [u8]) -> Vec<u8> needs { std.sys.Fs } f
 
 @export("view_read")
 pub fn view_read(request: [u8], pack: [u8], mut out: [u8]) -> i32 {
-    provide { opfs.Mounted } {
+    provide { opfs.Fs } {
         let cmd = std.text.from_utf8_slice(request) ?? return -1
         let split = cmd.find(" ") ?? return -1
         let action = cmd[0..split].clone()

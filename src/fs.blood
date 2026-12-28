@@ -1,6 +1,6 @@
 namespace opfs
 
-pub shareable extern service Host {
+priv shareable extern service Host {
     fn request(op: [u8], path: [u8], data: [u8], fd: i32, at: u64, len: u64) -> i64 = "opfs_request"
     fn take(mut data: [u8]) = "opfs_take"
     fn meta(field: i32) -> i64 = "opfs_meta"
@@ -78,9 +78,10 @@ priv fn rename_path(from: str, to: str) needs { Host } fails { std.sys.IoError }
     let _ = call("rename",from,std.bytes.of_str(to).view_of(),0,0,0)?
 }
 
-pub bundle Mounted = { Host, Fs }
 
-pub layer Fs: std.sys.Fs needs { Host } {
+pub bundle Fs = { Host, Opfs }
+
+priv layer Opfs: std.sys.Fs needs { Host } {
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { load("read",path,0)? }
     fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { .None }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let _ = fetch("read",path,0,0,0,mut into)? }

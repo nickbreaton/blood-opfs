@@ -1,10 +1,15 @@
-import {mount,openSession,replaceFile} from 'opfs/src/js/mount.js'
 import {download} from './transport.js'
 import {execute} from './client.js'
 
 const root=async()=> (await navigator.storage.getDirectory()).getDirectoryHandle('repo-view',{create:true})
 const encoder=new TextEncoder()
 const modulePromise=WebAssembly.compileStreaming(fetch('read.wasm'))
+const runtimePromise=modulePromise.then(async module=>{
+  const {exports}=new WebAssembly.Instance(module,{env:{opfs_request:()=>0n,opfs_take(){},opfs_meta:()=>0n}})
+  const ptr=exports.opfs_js_ptr(),len=exports.opfs_js_len()
+  const source=new TextDecoder().decode(new Uint8Array(exports.memory.buffer,ptr,len))
+  return import(URL.createObjectURL(new Blob([source],{type:'text/javascript'})))
+})
 const progress=message=>postMessage({progress:message})
 const sessions=new Map()
 function closeSession(id){
@@ -16,10 +21,12 @@ async function load(dir,path) {
   return JSON.parse(await (await handle.getFile()).text())
 }
 async function save(dir,path,data) {
+  const {replaceFile}=await runtimePromise
   const handle=await dir.getFileHandle(path,{create:true})
   await replaceFile(handle,encoder.encode(JSON.stringify(data)))
 }
 async function git(id,dir,action,arg='',pack){
+  const {mount,openSession}=await runtimePromise
   let session=sessions.get(id)
   if(!session){
     const volume=await dir.getDirectoryHandle('git',{create:true})

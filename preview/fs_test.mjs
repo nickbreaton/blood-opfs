@@ -16,10 +16,9 @@ const run=(cmd,args)=>{
 }
 let server,browser,failed=true
 try {
-  const raw=join(tmp,'raw.wasm'),wasmPath=join(tmp,'fs_test.wasm'),workerPath=join(tmp,'worker.js')
-  run('blood',['build','fstest.fs_basic','-o',raw,'--dev','--emit','cdylib','--target','wasm32-unknown-unknown'])
-  run(join(dir,'node_modules/.bin/wasm-opt'),[raw,'--enable-simd','--enable-bulk-memory','--enable-sign-ext','--enable-mutable-globals','--enable-nontrapping-float-to-int','--asyncify','--pass-arg=asyncify-imports@env.opfs_request','-o',wasmPath])
-  run('bunx',['esbuild','fs_test_worker.js','--bundle','--alias:opfs=..','--outfile='+workerPath])
+  const wasmPath=join(tmp,'fs_test.wasm'),workerPath=join(tmp,'worker.js')
+  run('blood',['build','fstest.fs_basic','-o',wasmPath,'--dev','--emit','cdylib','--target','wasm32-unknown-unknown'])
+  run('bunx',['esbuild','fs_test_worker.js','--bundle','--outfile='+workerPath])
   const wasm=readFileSync(wasmPath),worker=readFileSync(workerPath)
   server=http.createServer((req,res)=>{
     if(req.url==='/'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>fs test</title>')}

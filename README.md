@@ -1,6 +1,8 @@
 # opfs
 
-An OPFS-backed `std.sys.Fs` for Blood 0.0.25 WebAssembly applications. Blood implements the filesystem directly over the browser's Origin Private File System: paths, directories, descriptors, metadata, and random access are handled by Blood, while JavaScript in a dedicated worker supplies the browser primitives. There is no in-memory filesystem, volume file, or snapshot step.
+An OPFS-backed `std.sys.Fs` for Blood 0.0.25 WebAssembly applications. Blood implements the filesystem directly over the browser's Origin Private File System: paths, directories, descriptors, metadata, and random access are handled by Blood, while an embedded JavaScript runtime in a dedicated worker supplies the browser primitives. There is no in-memory filesystem, volume file, or snapshot step.
+
+The transport uses WebAssembly JSPI and runs in a browser with `WebAssembly.Suspending`/`WebAssembly.promising` (Chrome/Edge 137+, Firefox 153+, Safari 27+). There is no Binaryen or `wasm-opt` build step.
 
 ## Install from GitHub
 
@@ -10,34 +12,28 @@ Add the following dependency to your package. Replace OWNER, REPO and COMMIT wit
 Dep {
     name: "opfs"
     source: .Git { url: "https://github.com/OWNER/REPO.git", rev: "COMMIT" }
-    caps: [.Fs]
     allow_ffi: true
 }
 ```
 
-Run `blood pkg lock`. Grant the caller `.Fs` and link with `--allow-undefined` as in [the preview manifest](preview/app/package.blood). Resolve the worker import by aliasing `opfs` to the package directory from `blood pkg info opfs --json` (`cache_path`).
+Run `blood pkg lock`. If your package declares a `caps` list, include `.Fs`; otherwise omit it. Nothing else needs to be added to the consumer manifest or linker flags.
+
+[`src/host.c`](src/host.c) defines the `opfs_*` symbols, emits the `env.opfs_request`/`opfs_take`/`opfs_meta` imports, embeds [`src/js/mount.js`](src/js/mount.js) in the final WASM module, and exports `opfs_js_ptr()` / `opfs_js_len()`. The C shim uses C23 `#embed`, so building requires a Clang with wasm32 and `#embed` support.
 
 ## Build
 
-`std.sys.Fs` is synchronous, so the module must be instrumented with Binaryen's Asyncify. It pauses the WASM stack while the worker performs asynchronous OPFS directory work, then resumes with the result.
-
 ```sh
 blood build app.main -o app.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-wasm-opt app.wasm \
-  --enable-simd --enable-bulk-memory --enable-sign-ext \
-  --enable-mutable-globals --enable-nontrapping-float-to-int \
-  --asyncify --pass-arg=asyncify-imports@env.opfs_request \
-  -o app.async.wasm
 ```
 
-Only `env.opfs_request` is asynchronous. `opfs_take` and `opfs_meta` stay synchronous.
+That is the whole build. `mount` wraps `env.opfs_request` with `WebAssembly.Suspending` and invoked exports with `WebAssembly.promising`.
 
 ## Use
 
-Inside a fallible Blood operation, provide `opfs.Mounted`:
+Inside a fallible Blood operation, provide `opfs.Fs`:
 
 ```blood
-provide { opfs.Mounted } {
+provide { opfs.Fs } {
     std.sys.Fs.make_dir_all("notes")?
     std.sys.Fs.write("notes/example",std.bytes.of_str("hello"))?
     let data = std.sys.Fs.read("notes/example")?
@@ -45,26 +41,39 @@ provide { opfs.Mounted } {
 }
 ```
 
-`opfs.Mounted` supplies `opfs.Host` and `opfs.Fs`. Ordinary Blood code and packages that require `std.sys.Fs`, including `git.object.Store`, can use the mounted filesystem. Changes are written directly to OPFS; there is nothing to commit.
+`opfs.Fs` is the public bundle containing the private `Host` bridge and `Opfs` layer. Ordinary Blood code and packages that require `std.sys.Fs`, including `git.object.Store`, can use the mounted filesystem. Changes are written directly to OPFS; there is nothing to commit.
 
-### Worker
+### Worker bootstrap
+
+The JavaScript runtime is embedded in your WASM module. A dedicated worker can extract and import it directly:
 
 ```js
-import { mount, openSession } from 'opfs/src/js/mount.js'
+const modulePromise = WebAssembly.compileStreaming(fetch('app.wasm'))
+const runtimePromise = modulePromise.then(async module => {
+  const { exports } = new WebAssembly.Instance(module, {
+    env: { opfs_request: () => 0n, opfs_take() {}, opfs_meta: () => 0n },
+  })
+  const ptr = exports.opfs_js_ptr(), len = exports.opfs_js_len()
+  const source = new TextDecoder().decode(
+    new Uint8Array(exports.memory.buffer, ptr, len))
+  return import(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })))
+})
 
+const { mount, openSession } = await runtimePromise
+const module = await modulePromise
 const root = await (await navigator.storage.getDirectory())
   .getDirectoryHandle('notes', { create: true })
-const module = await WebAssembly.compileStreaming(fetch('notes.async.wasm'))
 
 const status = await mount(module, root, (api, invoke) =>
   invoke(api.save_notes))
 ```
 
+- The extraction instance is only used to read the embedded runtime. Provide stubs for any other `env` imports your module uses; the real instance is created by `mount`.
+- If your CSP blocks `blob:` module imports, vendor [`src/js/mount.js`](src/js/mount.js) directly and import `{ mount, openSession }` from it instead.
 - `root` is the OPFS directory mounted at `/`.
-- `module` must be the Asyncify-instrumented module.
-- Invoke exported functions that touch `std.sys.Fs` through `invoke(fn, ...args)`. `invoke` handles unwind and rewind and returns the export's result.
+- Invoke exported functions that touch `std.sys.Fs` through `invoke(fn, ...args)`. `invoke` wraps the export with `WebAssembly.promising` and returns a Promise; `mount` awaits your callback.
 - Each `mount` call starts a fresh WASM instance. Without a session, handles still open when `run` returns or throws are closed.
-- Call `invoke` one at a time. Do not mount two instances on the same root concurrently.
+- Call `invoke` one at a time. Suspended calls share the WASM linear-memory stack, so do not overlap them. Do not mount two instances on the same root concurrently.
 
 To reuse OPFS handles across calls, create a session and close it when done:
 
@@ -94,7 +103,7 @@ OPFS has no hard links, symbolic links, or POSIX locks. `link_os` and `lock` fai
 
 File metadata is limited to what OPFS exposes: inodes are a stable hash of the path, `nlink` is 1, file modification time is the handle timestamp, and directory modification time is zero. Synthetic POSIX mode bits are reported (`0o040755` for directories, `0o100644` for files); requested creation modes are ignored, and `dev` and `changed` are zero. `temp_seed` returns a random nonce.
 
-Once a descriptor is open, descriptor reads, writes, truncation, sync, cached stat, and close are handled synchronously without unwinding Asyncify. On Chrome, reads land directly in WASM memory and writes pass WASM-memory views straight to OPFS. On WebKit, views are copied first because WebKit treats a typed-array view into WASM memory as its whole backing buffer. File copies and non-move renames use 1 MiB chunks. Flush runs before the last descriptor closes or a mount exits.
+Once a descriptor is open, descriptor reads, writes, truncation, sync, cached stat, and close are handled synchronously without suspending the WASM stack. Reads and writes use typed-array views directly into WASM memory through `FileSystemSyncAccessHandle` on all supported browsers, with no JavaScript-side copy. Whole-file replacement also uses `FileSystemSyncAccessHandle` because WebKit 27's `createWritable()` still ignores typed-array view bounds. File copies and non-move renames use 1 MiB chunks. Flush runs before the last descriptor closes or a mount exits.
 
 Renames use `FileSystemHandle.move()` when the target does not exist and the browser exposes it. Rename-over-existing and browsers without `move` fall back to chunked copy plus delete, which is not atomic. Descriptor handles are cached for one `mount` call, or across calls sharing an `openSession()` session, and handles are opened eagerly on `open`. OPFS synchronous access handles require a dedicated worker. The current implementation is not intended for native or Node environments.
 

@@ -1,1 +1,5 @@
-Package { name: "opfs", src: "src", caps: [.Fs], ffi: Ffi { symbols: ["opfs_*"] } }
+Package {
+    name: "opfs"
+    src: "src"
+    ffi: Ffi { symbols: ["opfs_*"], common: Link { c_sources: ["src/host.c"] } }
+}

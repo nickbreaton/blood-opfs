@@ -11,8 +11,5 @@
     "test": "node smoke.mjs",
     "test:fs": "node fs_test.mjs",
     "test:fs:webkit": "WEBKIT=1 node fs_test.mjs"
-  },
-  "devDependencies": {
-    "binaryen": "^134.0.0"
   }
 }

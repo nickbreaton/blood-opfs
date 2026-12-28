@@ -1,10 +1,6 @@
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const errors = {NotFoundError:-1, NotAllowedError:-2, SecurityError:-2,
   InvalidModificationError:-7, NoModificationAllowedError:-8, TypeError:-6}
-// WebKit's OPFS file APIs treat views into WASM memory (and some subarray
-// views) as their whole backing buffer. Copy views only in WebKit browsers.
-const copyViews = typeof navigator !== 'undefined' &&
-  /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent)
 const COPY_CHUNK = 1024*1024
 function fail(code) { throw Object.assign(new Error('OPFS'), {status:code}) }
 function inodeOf(key) {
@@ -15,19 +11,10 @@ function inodeOf(key) {
 function closeEntry(entry) {
   try { entry.io.flush() } finally { entry.io.close() }
 }
-function readInto(io,dest,at) {
-  if (!copyViews) return io.read(dest,{at})
-  const buf = new Uint8Array(dest.length)
-  const n = io.read(buf,{at})
-  dest.set(buf.subarray(0,n))
-  return n
-}
 function writeChunks(io,data,at) {
-  const payload = copyViews ? data.slice() : data
   let n = 0
-  while (n<payload.length) {
-    const chunk = n===0 ? payload : copyViews ? payload.slice(n) : payload.subarray(n)
-    const wrote = io.write(chunk,{at:at+n})
+  while (n<data.length) {
+    const wrote = io.write(n===0 ? data : data.subarray(n),{at:at+n})
     if (!wrote) fail(-9)
     n += wrote
   }
@@ -51,20 +38,18 @@ export function openSession(root, options) {
   return new Session(root,options)
 }
 
-// Suspend only the requesting import. Rewinding restores the original WASM
-// stack and returns its completed result without repeating the operation.
+// OPFS imports use JSPI. Synchronous descriptor operations return directly;
+// path operations return Promises that suspend the WASM stack until resolved.
 export async function mount(module, root, run) {
   const session = root instanceof Session ? root : null
   if (session && session.closed) throw Error('Session is closed')
+  if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
+    throw Error('The OPFS runtime requires WebAssembly JSPI (Chrome/Edge 137+, Firefox 153+, Safari 27+).')
   const state = session ? session.state : new Directory(root,false)
-  let api, stack, pending, result
+  let api
   const view = (p,n) => new Uint8Array(api.memory.buffer,p,n)
   const env = {
     opfs_request(o,on,p,pn,b,bn,fd,at,len) {
-      if (api.asyncify_get_state() === 2) {
-        api.asyncify_stop_rewind()
-        return result
-      }
       const op = decoder.decode(view(o,on))
       state.read = state.bytes = null
       if (fd) {
@@ -75,10 +60,8 @@ export async function mount(module, root, run) {
           return BigInt(e.status ?? errors[e.name] ?? -9)
         }
       }
-      pending = state.request(op,decoder.decode(view(p,pn)),view(b,bn),fd,Number(at),Number(len))
+      return state.request(op,decoder.decode(view(p,pn)),view(b,bn),fd,Number(at),Number(len))
         .then(BigInt, e=>BigInt(e.status ?? errors[e.name] ?? -9))
-      api.asyncify_start_unwind(stack)
-      return 0n
     },
     opfs_take(p,n) {
       const pending = state.read
@@ -86,7 +69,7 @@ export async function mount(module, root, run) {
       if (pending) {
         try {
           if (n > 0) {
-            const got = readInto(pending.io,view(p,n),pending.pos)
+            const got = pending.io.read(view(p,n),{at:pending.pos})
             if (pending.d && pending.op==='next') pending.d.pos = pending.pos + got
           }
         } finally {
@@ -99,20 +82,17 @@ export async function mount(module, root, run) {
     },
     opfs_meta(i) { return i===3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : state.meta[i] }
   }
+  env.opfs_request = new WebAssembly.Suspending(env.opfs_request)
   api = new WebAssembly.Instance(module,{env}).exports
   api.__wasm_call_ctors?.()
-  const capacity = 1024*1024
-  stack = api.blood_alloc(capacity,16)
-  if (!stack) throw Error('No WASM stack space')
-  new Uint32Array(api.memory.buffer,stack,2).set([stack+8,stack+capacity])
-  async function invoke(fn,...args) {
-    for (;;) {
-      const value = fn(...args)
-      if (!api.asyncify_get_state()) return value
-      api.asyncify_stop_unwind()
-      result = await pending
-      api.asyncify_start_rewind(stack)
+  const wrappers = new WeakMap()
+  const invoke = (fn,...args) => {
+    let wrapped = wrappers.get(fn)
+    if (!wrapped) {
+      wrapped = WebAssembly.promising(fn)
+      wrappers.set(fn,wrapped)
     }
+    return wrapped(...args)
   }
   try { return await run(api,invoke) }
   finally {
@@ -464,7 +444,7 @@ class Directory {
         if (!got) break
         let off = 0
         while (off<got) {
-          const chunk = off===0 && got===buf.length ? buf : copyViews ? buf.slice(off,got) : buf.subarray(off,got)
+          const chunk = off===0 && got===buf.length ? buf : buf.subarray(off,got)
           const wrote = targetIo.write(chunk,{at:at+off})
           if (!wrote) fail(-9)
           off += wrote
@@ -511,21 +491,12 @@ async function exists(dir,name) {
   try { await lookup(dir,name); return true }
   catch(e) { if (e.name==='NotFoundError') return false; throw e }
 }
-// OPFS writable streams are unavailable in earlier WebKit workers.
-export async function replaceFile(file, bytes, copy=copyViews) {
-  const data = copy ? bytes.slice() : bytes
-  if (file.createWritable) {
-    const out = await file.createWritable()
-    try { await out.write(data); await out.close() }
-    catch (error) { await out.abort().catch(()=>{}); throw error }
-    return
-  }
+export async function replaceFile(file, bytes) {
   const handle = await file.createSyncAccessHandle()
   try {
     let at = 0
-    while (at < data.length) {
-      const chunk = at===0 ? data : copyViews ? data.slice(at) : data.subarray(at)
-      const n = handle.write(chunk,{at})
+    while (at < bytes.length) {
+      const n = handle.write(at===0 ? bytes : bytes.subarray(at),{at})
       if (!n) throw Error('Incomplete OPFS write')
       at += n
     }
