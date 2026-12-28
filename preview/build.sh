@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Blood Web preview into public/. Requires Blood 0.0.25 and no npm packages.
+# Build the Blood Web preview into public/. Requires Blood and no npm packages.
 set -eu
 cd "$(dirname "$0")"
 

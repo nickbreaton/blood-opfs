@@ -135,7 +135,7 @@ const hostImports = {
 async function createWorkerSession() {
   const runtime = await opfsRuntimePromise
   const module = await wasmModulePromise
-  const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('repo-view', {create: true})
+  const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('repositories', {create: true})
   const instance = await runtime.openInstance(module, root, {persist: true, maxOpenFiles: 0, imports: hostImports})
   const {api, invoke} = instance
   wasmApi = api

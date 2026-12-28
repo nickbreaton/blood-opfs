@@ -1,8 +1,8 @@
 # opfs
 
-An OPFS-backed `std.sys.Fs` for Blood 0.0.25 WebAssembly applications. Blood implements the filesystem directly over the browser's Origin Private File System: paths, directories, descriptors, metadata, and random access are handled by Blood, while an embedded JavaScript runtime in a dedicated worker supplies the browser primitives. There is no in-memory filesystem, volume file, or snapshot step.
+An OPFS-backed `std.sys.Fs` for Blood WebAssembly applications. Blood implements the filesystem directly over the browser's Origin Private File System: paths, directories, descriptors, metadata, and random access are handled by Blood, while an embedded JavaScript runtime in a dedicated worker supplies the browser primitives. There is no in-memory filesystem, volume file, or snapshot step.
 
-The transport uses WebAssembly JSPI and runs in a browser with `WebAssembly.Suspending`/`WebAssembly.promising` (Chrome/Edge 137+, Firefox 153+, Safari 27+). There is no Binaryen or `wasm-opt` build step.
+The transport uses WebAssembly JSPI and runs in a browser with `WebAssembly.Suspending`/`WebAssembly.promising`. There is no Binaryen or `wasm-opt` build step.
 
 ## Install from GitHub
 
