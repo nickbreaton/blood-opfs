@@ -9,7 +9,6 @@ pub struct Manifest {
     pub id: str,
     /// Normalized HTTPS clone URL.
     pub url: str,
-    pub last_path: str,
     /// Default branch at clone time.
     pub branch: str,
     /// History depth requested at clone time.
@@ -18,8 +17,6 @@ pub struct Manifest {
     pub sha: str,
     /// Newest commit known from the remote (`refs/remotes/origin/HEAD`).
     pub tip: str,
-    /// Non-gitlink file paths in the checked-out tree.
-    pub files: Vec<str>,
     /// Recent commits shown in the history dialog.
     pub commits: Vec<Revision>,
 }
@@ -27,14 +24,23 @@ pub struct Manifest {
 pub fn Manifest.empty() -> Manifest {
     Manifest {
         name: "",
-        last_path: "",
         id: "",
         url: "",
         branch: "",
         depth: 1u64,
         sha: "",
         tip: "",
-        files: [],
         commits: [],
     }
+}
+
+/// One file or folder in the sidebar. A folder reads its children when first opened.
+pub struct TreeItem {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+    pub loaded: bool = false,
+    /// This folder's children are `tree[first_child..last_child]` in AppState.
+    pub first_child: u64 = 0u64,
+    pub last_child: u64 = 0u64,
 }

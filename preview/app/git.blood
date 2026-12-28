@@ -1,7 +1,6 @@
 /// Operations on a bare repository. Only clone needs the pack writer in pack.blood.
 namespace viewer
 
-const MAX_TRACKED_FILES: u64 = 50000u64
 const MAX_HISTORY_COMMITS: u64 = 500u64
 const ORIGIN_REF_PREFIX: str = "refs/remotes/origin/"
 const ORIGIN_HEAD_REF: str = "refs/remotes/origin/HEAD"
@@ -17,7 +16,6 @@ pub struct GitSnapshot {
     pub sha: str,
     pub tip: str,
     pub branch: str = "",
-    pub files: Vec<str> = [],
     pub commits: Vec<Revision> = [],
 }
 
@@ -53,10 +51,9 @@ pub fn checkout(id: str, revision: str) -> std.Result<GitSnapshot, str> needs { 
         let repo = git.open_bare("$id/git")?
         let store = git.object.Store.open(repo)?
         let rev = git.rev.rev_parse(repo, mut store, revision)?
-        let (oid, commit) = store.peel_to_commit(rev)?
+        let (oid, _) = store.peel_to_commit(rev)?
         let snapshot = metadata(repo)?
         snapshot.sha = oid.to_hex()
-        snapshot.files = list_tree_files(mut store, commit.tree)?
         write_ref_file("$id/git", "HEAD", snapshot.sha)?
         .Ok(snapshot)
     } catch {
@@ -107,18 +104,36 @@ priv fn parent_directory(path: str) -> str {
     if end == 0u64 { "." } else { path[0..end].clone() }
 }
 
-/// Lists every non-gitlink file path in `tree`. A tree-to-empty diff is the native
-/// whole-tree walker, so directory recursion and path ordering stay inside `pkg/git`.
-priv fn list_tree_files(mut store: git.object.Store, tree: git.Oid) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let changes = git.diff.diff_trees(mut store, .None, .Some(tree), git.diff.TreeDiffOptions.default())?
-    let files: Vec<str> = []
-    for change in changes {
-        // Submodule entries are tree links, not readable files in this repository.
-        if (change.new_mode & 0xF000u32) == 0xE000u32 { continue }
-        if files.len() >= MAX_TRACKED_FILES { fail .ObjectTooLarge { size: files.len() } }
-        files.push(change.path.clone())
+/// Reads one directory of the checked-out commit. An empty path is the top level.
+pub fn read_directory(id: str, path: str) -> std.Result<Vec<TreeItem>, str> needs { std.sys.Fs } {
+    try {
+        let repo = git.open_bare("$id/git")?
+        let store = git.object.Store.open(repo)?
+        let head = git.refs.resolve_head(repo)? ?? fail git.Error.InvalidOid
+        let commit = store.read_commit(head)?
+        let tree = if path.is_empty() { commit.tree } else { store.read_tree_path(commit.tree, path)?.oid }
+        let items: Vec<TreeItem> = []
+        for entry in store.read_tree(tree)?.entries {
+            // A submodule points to another repository, so there is nothing to read here.
+            if (entry.mode & 0xF000u32) == 0xE000u32 { continue }
+            items.push(TreeItem {
+                name: entry.name.clone(),
+                path: if path.is_empty() { entry.name.clone() } else { "$path/${entry.name}" },
+                is_dir: entry.is_dir(),
+            })
+        }
+        items.sort_by { a, b =>
+            if a.is_dir != b.is_dir {
+                if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
+            } else {
+                std.text.cmp(a.name, b.name)
+            }
+        }
+        .Ok(items)
+    } catch {
+        std.sys.IoError { .. } => .Err("Could not access the local repository."),
+        e => .Err(std.text.show(e)),
     }
-    files
 }
 
 /// Returns the recent commit list using the native revision walker.

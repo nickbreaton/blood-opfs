@@ -1,4 +1,4 @@
-/// Restore bare repositories and cache their file lists and history in Git config.
+/// Restore bare repositories and cache their recent history in Git config.
 ///
 /// OPFS stores only repositories: each `<id>/git` is a bare-style Git directory. Display
 /// metadata lives in that repository's Git config and standard remote-tracking refs.
@@ -11,10 +11,7 @@ namespace viewer
 pub struct RepoConfig {
     pub url: str,
     pub depth: u64,
-    pub last_path: str,
     pub current: bool,
-    /// Cached so a page refresh does not have to decode the Git tree.
-    pub files: Vec<str>,
     /// Cached recent commits so opening the commit dialog needs no pack traversal.
     pub commits: Vec<Revision>,
 }
@@ -23,9 +20,7 @@ pub fn RepoConfig.default() -> RepoConfig {
     RepoConfig {
         url: "",
         depth: 1u64,
-        last_path: "",
         current: false,
-        files: [],
         commits: [],
     }
 }
@@ -66,12 +61,8 @@ pub fn read_repo_config(id: str) -> RepoConfig needs { std.sys.Fs } {
         } else if section == "preview" {
             if key == "depth" {
                 config.depth = std.num.parse_u64(value) ?? 1u64
-            } else if key == "lastPath" {
-                config.last_path = value
             } else if key == "current" {
                 config.current = value == "1" || value == "true"
-            } else if key == "files" {
-                config.files = std.json.decode<Vec<str>>(value) catch { std.json.Bad { .. } => continue }
             } else if key == "commits" {
                 config.commits = std.json.decode<Vec<Revision>>(value) catch { std.json.Bad { .. } => continue }
             }
@@ -86,9 +77,8 @@ pub fn write_repo_config(id: str, config: RepoConfig) -> bool needs { std.sys.Fs
     let git_dir = "$id/git"
     std.sys.Fs.make_dir_all(git_dir) catch { std.sys.IoError { .. } => return false }
     let current_value = if config.current { "1" } else { "0" }
-    let files_json = std.json.encode(config.files)
     let commits_json = std.json.encode(config.commits)
-    let text = "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = ${config.url}\n[preview]\n\tdepth = ${config.depth}\n\tlastPath = ${config.last_path}\n\tcurrent = ${current_value}\n\tfiles = ${files_json}\n\tcommits = ${commits_json}\n"
+    let text = "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = ${config.url}\n[preview]\n\tdepth = ${config.depth}\n\tcurrent = ${current_value}\n\tcommits = ${commits_json}\n"
     std.sys.Fs.write("$git_dir/config", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return false }
     true
 }
@@ -97,9 +87,7 @@ pub fn save_repo_config(repo: Manifest, current: bool) -> bool needs { std.sys.F
     write_repo_config(repo.id, RepoConfig {
         url: repo.url.clone(),
         depth: repo.depth,
-        last_path: repo.last_path.clone(),
         current: current,
-        files: repo.files.clone(),
         commits: repo.commits.clone(),
     })
 }
@@ -147,10 +135,8 @@ pub fn finish_clone(id: str, download: DownloadedPack) -> std.Result<GitSnapshot
         let repo = git.open_bare(base)?
         let store = git.object.Store.open(repo)?
         let oid = git.Oid.parse(tip)?
-        let commit = store.read_commit(oid)?
         .Ok(GitSnapshot {
             sha: tip.clone(), tip: tip.clone(), branch: branch.clone(),
-            files: list_tree_files(mut store, commit.tree)?,
             commits: load_history(mut store, oid)?,
         })
     } catch {
@@ -197,14 +183,12 @@ pub fn load_workspace() -> LoadedWorkspace needs { std.sys.Fs } {
         let snapshot = repo_metadata(id) ?? continue
         let repo = Manifest {
             name: repo_name_from_url(config.url),
-            last_path: config.last_path,
             id: id.clone(),
             url: config.url,
             branch: snapshot.branch,
             depth: config.depth,
             sha: snapshot.sha,
             tip: snapshot.tip,
-            files: config.files,
             commits: config.commits,
         }
         if config.current { current_id = id.clone() }

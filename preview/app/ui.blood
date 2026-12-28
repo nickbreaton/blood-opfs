@@ -15,19 +15,12 @@ pub enum Msg {
     CancelRemoval
     ImageFailed
     OpenFile(u64)
+    OpenFolder(u64)
     History
     CloseHistory
     HashInput
     CheckoutSubmit
     CheckoutCommit(u64)
-}
-
-/// The viewport media query result; unknown until the host reports it.
-@derive(Copy, Eq, Show)
-pub enum MobileMode {
-    Unknown
-    Mobile
-    Desktop
 }
 
 /// Each timer resumes exactly one operation, carrying only its inputs.
@@ -51,6 +44,7 @@ pub enum RepoAction {
     Clone(str)
     Select(str)
     Read(str)
+    List(u64)
     History
     Checkout(str)
     Delete
@@ -59,8 +53,11 @@ pub enum RepoAction {
 /// Full SPA state, held by `web.IslandHost` for as long as the page is open.
 pub struct AppState {
     pub action: RepoAction = .None,
-    /// Invalidate the memoized tree and preview together when their inputs change.
-    pub content_revision: u64 = 1u64,
+    /// The tree and preview redraw only when their revision changes.
+    pub tree_revision: u64 = 1u64,
+    pub preview_revision: u64 = 1u64,
+    /// Every file and folder read so far. `tree[0]` is the top level.
+    pub tree: Vec<TreeItem> = [],
     pub repos: Vec<Manifest> = [],
     pub current_id: str = "",
     pub url: str = "",
@@ -70,11 +67,8 @@ pub struct AppState {
     pub history_open: bool = false,
     /// True on mobile when the tree is showing instead of the preview pane.
     pub browse: bool = true,
-    pub mobile: MobileMode = .Unknown,
     /// Path shown in the preview pane, or empty when nothing is loaded.
     pub active_path: str = "",
-    /// Path highlighted in the file tree; on mobile it can be marked without loading it.
-    pub marked_path: str = "",
     pub preview: Preview = Preview.none(),
     pub preview_size: u64 = 0u64,
     pub next_id: u64 = 1u64,
@@ -82,8 +76,8 @@ pub struct AppState {
     pub confirming_removal: bool = false,
 }
 
-/// Restores the saved repositories and asks the host for the mobile media query.
-pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+/// Restores the saved repositories and shows the current one.
+pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     let workspace = load_workspace()
     state.repos = workspace.repos
     state.current_id = workspace.current_id
@@ -92,7 +86,6 @@ pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, 
         let id = state.repos[index].id.clone()
         show_repo(mut state, id, mut cmds)
     }
-    cmds.match_media(LAYOUT_QUERY_ID, "(max-width:680px),(max-height:480px)")
 }
 
 /// UI-only changes render immediately. Repository actions defer rendering
@@ -136,17 +129,19 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
         }
         .ImageFailed => {
             if state.preview.kind != .Image { return false }
-            state.content_revision += 1u64
+            state.preview_revision += 1u64
             state.preview = Preview.text("Could not display image.")
             clear_preview_image(mut cmds)
             true
         }
         .OpenFile(index) => {
             if cloning(state) { return false }
-            let repo_idx = current_index(state) ?? return false
-            if index >= state.repos[repo_idx].files.len() { return false }
-            let path = state.repos[repo_idx].files[index].clone()
-            state.action = .Read(path)
+            state.action = .Read(state.tree[index].path.clone())
+            false
+        }
+        .OpenFolder(index) => {
+            // The browser opens and closes the folder. Blood only fills it in once.
+            if !state.tree[index].loaded { state.action = .List(index) }
             false
         }
         .History => {
@@ -189,13 +184,14 @@ priv fn run_action(mut state: AppState, move action: RepoAction, mut cmds: web.C
         .Clone(url) => start_clone(mut state, url, mut cmds),
         .Select(id) => show_repo(mut state, id, mut cmds),
         .Read(path) => show_file(mut state, path, mut cmds),
+        .List(index) => open_folder(mut state, index),
         .Delete => delete_current_repo(mut state, mut cmds),
         .History => open_history(mut state),
         .Checkout(revision) => checkout_revision(mut state, revision, mut cmds),
     }
 }
 
-/// Applies host replies (timers, media queries and hook events).
+/// Applies host replies (timers and hook events).
 pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http, Page } {
     match event {
         .Port(port) => {
@@ -210,15 +206,6 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
         }
         .Timeout(id) if id == WORK_TIMER_ID => {
             resume_work(mut state, mut cmds)
-            true
-        }
-        .Media(id, matches) if id == LAYOUT_QUERY_ID => {
-            state.content_revision += 1u64
-            state.mobile = if matches { .Mobile } else { .Desktop }
-            if !state.current_id.is_empty() && state.active_path.is_empty() && state.marked_path.is_empty() && state.preview.kind == .None {
-                let current = state.current_id.clone()
-                show_repo(mut state, current, mut cmds)
-            }
             true
         }
         _ => false,

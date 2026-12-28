@@ -1,9 +1,7 @@
 namespace viewer
 
-// These are request IDs we choose and Blood Web echoes back. They identify
-// the responsive layout subscription and the timer for deferred work.
-const LAYOUT_QUERY_ID: u32 = 1u32
-const WORK_TIMER_ID: u32 = 2u32
+// We choose this ID and Blood Web echoes it back when the timer fires.
+const WORK_TIMER_ID: u32 = 1u32
 
 priv fn schedule_work(mut cmds: web.Cmds<Msg>) {
     cmds.timeout(WORK_TIMER_ID, 0u32)
@@ -26,10 +24,6 @@ priv fn image_url(bytes: [u8], mime: str) -> str needs { Images } {
 
 priv fn clear_preview_image(mut cmds: web.Cmds<Msg>) {
     cmds.port("preview", "")
-}
-
-priv fn reveal_selected_file(mut cmds: web.Cmds<Msg>) {
-    cmds.port("filesTree", "reveal")
 }
 
 priv fn scroll_tree_to_top(mut cmds: web.Cmds<Msg>) {

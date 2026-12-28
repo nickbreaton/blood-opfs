@@ -1,67 +1,25 @@
 /// Render the page from AppState. All interactions emit Msg values.
 namespace viewer
 
-priv struct TreeItem {
-    pub name: str,
-    pub path: str,
-    pub is_dir: bool,
-    pub file_index: u64,
-}
-
-priv fn tree_insert(mut map: Map<str, Vec<TreeItem>>, parent: str, move entry: TreeItem) {
-    let list = map.get_cloned_str(parent) ?? []
-    let found = false
-    for i in 0..list.len() {
-        if list[i].path == entry.path { found = true }
-    }
-    if !found { list.push(move entry) }
-    map.insert(parent.clone(), list)
-}
-
-priv fn group_files_by_directory(files: Vec<str>) -> Map<str, Vec<TreeItem>> {
-    let map: Map<str, Vec<TreeItem>> = Map.new()
-    for file_idx in 0..files.len() {
-        let path = files[file_idx].clone()
-        let parts = path.split("/")
-        let parent = ""
-        for part_idx in 0..parts.len() {
-            let part = parts[part_idx].clone()
-            let full = if parent.is_empty() { part.clone() } else { "$parent/$part" }
-            let is_dir = part_idx + 1u64 < parts.len()
-            let entry = TreeItem { name: part, path: full.clone(), is_dir: is_dir, file_index: file_idx }
-            tree_insert(mut map, parent, move entry)
-            if is_dir { parent = full } else { break }
-        }
-    }
-    map
-}
-
-priv fn draw_file_tree(mut view: web.View<Msg>, map: view Map<str, Vec<TreeItem>>, parent: str, active: str) {
-    let list = map.get_cloned_str(parent) ?? []
-    list.sort_by { a, b =>
-        if a.is_dir != b.is_dir {
-            if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
-        } else {
-            std.text.cmp(a.name, b.name)
-        }
-    }
-    for i in 0..list.len() {
-        let item = list[i].clone()
+priv fn draw_folder(state: AppState, folder: TreeItem, mut view: web.View<Msg>) {
+    for i in folder.first_child..folder.last_child {
+        let item = state.tree[i]
         if item.is_dir {
             let _ = view.open("details")
             view.key("d:${item.path}")
             let _ = view.open("summary")
+            view.on_click(Msg.OpenFolder(i))
             view.text(item.name.clone())
             view.close()
             let _ = view.open("div")
-            draw_file_tree(mut view, map, item.path, active)
+            draw_folder(state, item, mut view)
             view.close()
             view.close()
         } else {
             let _ = view.open("button")
             view.key("f:${item.path}")
-            if item.path == active { view.attr("aria-current", "page") }
-            view.on_click(Msg.OpenFile(item.file_index))
+            if item.path == state.active_path { view.attr("aria-current", "page") }
+            view.on_click(Msg.OpenFile(i))
             view.text(item.name.clone())
             view.close()
         }
@@ -147,10 +105,6 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
     }
     view.on_click(Msg.History)
     view.close()
-    let _ = view.open("span")
-    view.id("meta")
-    view.text(if has_repo { "${repo.files.len()} files" } else { "" })
-    view.close()
     let _ = view.open("button")
     view.id("remove")
     view.bool_attr("disabled", cloning(state) || !has_repo)
@@ -160,18 +114,11 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
     view.close()
 }
 
-priv fn draw_file_sidebar(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
+priv fn draw_file_sidebar(state: AppState, mut view: web.View<Msg>) {
     let _ = view.open("aside")
     view.id("filesTree")
     view.aria_label("Files")
-    if has_repo && state.mobile != .Unknown {
-        if repo.files.len() == 0u64 {
-            if state.mobile == .Mobile { view.text("No tracked files") }
-        } else {
-            let directories = group_files_by_directory(repo.files)
-            draw_file_tree(mut view, directories, "", state.marked_path)
-        }
-    }
+    if state.tree.len() > 0u64 { draw_folder(state, state.tree[0], mut view) }
     view.close()
 }
 
@@ -225,23 +172,18 @@ priv fn draw_preview_pane(state: AppState, path_label: str, size_label: str, mut
 }
 
 priv fn draw_workspace(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
-    let path_label = if has_repo {
-        if !state.active_path.is_empty() { state.active_path.clone() }
-        else if repo.files.len() == 0u64 { "No tracked files" }
-        else { "" }
-    } else { "" }
+    let path_label = if state.active_path.is_empty() { "Select a file" } else { state.active_path.clone() }
     let size_label = if state.preview.kind != .None { format_byte_count(state.preview_size) } else { "" }
     let _ = view.open("section")
     view.id("workspace")
     view.bool_attr("hidden", !has_repo)
-    if has_repo && state.mobile != .Unknown { view.style_attr("visibility:visible") }
     draw_workspace_nav(state, has_repo, repo, mut view)
     let _ = view.open("main")
     view.class(if state.browse { "browse" } else { "" })
-    view.memo(1u64, state.content_revision) { subtree =>
-        draw_file_sidebar(state, has_repo, repo, mut subtree)
+    view.memo(1u64, state.tree_revision) { subtree =>
+        draw_file_sidebar(state, mut subtree)
     }
-    view.memo(2u64, state.content_revision) { subtree =>
+    view.memo(2u64, state.preview_revision) { subtree =>
         draw_preview_pane(state, path_label, size_label, mut subtree)
     }
     view.close()

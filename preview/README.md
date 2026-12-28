@@ -1,6 +1,6 @@
 # Browse a Git repository in OPFS
 
-This example clones a public repository in the browser and opens it with Blood's Git library. Refresh the page to reopen the same files from browser storage.
+This example clones a public repository in the browser and opens it with Blood's Git library. Refresh the page and your repositories are still there, loaded from browser storage.
 
 Run these commands from this directory.
 
@@ -30,9 +30,13 @@ The loop calls `Page.next()` to wait for an event. That pauses Blood, not the br
 1. [view.blood](app/view.blood) binds each file button to `Msg.OpenFile(index)`.
 2. [ui.blood](app/ui.blood) looks up the path and requests `RepoAction.Read(path)`. Blood Web's event callback has no filesystem access, so the event loop runs the action next, before sending a patch to the page.
 3. [file.blood](app/file.blood) calls `read_file` in [git.blood](app/git.blood). It opens the bare repository, resolves HEAD and reads the blob at that path.
-4. Blood prepares the preview and remembers the path on the repository. The view redraws. `View.memo` lets unrelated changes, such as typing in the URL input, skip the tree and preview.
+4. Blood prepares the preview and the view redraws. `View.memo` lets unrelated changes, such as typing in the URL input, skip the tree and preview.
 
-[repositories.blood](app/repositories.blood) handles switching repositories, history, checkout and removal. [storage.blood](app/storage.blood) restores repositories from `repositories/<id>/git` in OPFS. Each repository's config holds the origin URL, selection and cached file and commit lists. Checkout changes the detached HEAD without creating a working copy.
+[repositories.blood](app/repositories.blood) handles switching repositories, history, checkout and removal. [storage.blood](app/storage.blood) restores repositories from `repositories/<id>/git` in OPFS. Each repository's config holds the origin URL, whether it was selected and a cached commit list. Checkout changes the detached HEAD without creating a working copy.
+
+## Follow a folder click
+
+Only the top level is read when a repository opens. The first click on a folder requests `RepoAction.List(index)`, and `read_directory` in [git.blood](app/git.blood) reads that one Git tree. The browser opens and closes folders by itself after that.
 
 ## Follow a clone
 

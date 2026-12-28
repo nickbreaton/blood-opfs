@@ -2,8 +2,8 @@ import {createHost} from './blood-dom.js'
 import {mount} from './opfs.blood.js'
 
 // Built-in Blood Web commands and notifications this app uses.
-const CLIENT_COMMAND = Object.freeze({TIMEOUT: 2, MATCH_MEDIA: 11, PORT: 30})
-const HOST_NOTIFY = Object.freeze({TIMEOUT: 2, MEDIA: 7})
+const CLIENT_COMMAND = Object.freeze({TIMEOUT: 2, PORT: 30})
+const HOST_NOTIFY = Object.freeze({TIMEOUT: 2})
 const DOM_EVENT = 0
 
 const encoder = new TextEncoder()
@@ -69,7 +69,7 @@ window.__bw_hooks = {
 }
 
 // Blood Web's mountWasm handles commands itself, but it only accepts modules
-// without imports. This app imports OPFS, so it handles the three it uses.
+// without imports. This app imports OPFS, so it handles the two it uses.
 function deliverPort(message) {
   const separator = message.indexOf('\n')
   const element = document.getElementById(message.slice(0, separator))
@@ -81,25 +81,12 @@ function deliverPort(message) {
   if (!element) return
   if (data === 'top') element.scrollTop = 0
   if (data === 'end') element.scrollLeft = element.scrollWidth
-  if (data === 'reveal') {
-    const active = element.querySelector('[aria-current]')
-    if (!active) return
-    for (let node = active.parentElement; node && node !== element; node = node.parentElement) {
-      if (node.tagName === 'DETAILS') node.open = true
-    }
-    active.scrollIntoView({block: 'nearest'})
-  }
 }
 
 function handleClientCommand(kind, reqId, payload) {
   const value = decoder.decode(payload)
   if (kind === CLIENT_COMMAND.TIMEOUT) {
     setTimeout(() => sendEvent(HOST_NOTIFY.TIMEOUT, reqId), Number(value))
-  } else if (kind === CLIENT_COMMAND.MATCH_MEDIA) {
-    const query = matchMedia(value)
-    const reply = () => sendEvent(HOST_NOTIFY.MEDIA, reqId, query.matches ? '1' : '0')
-    query.addEventListener('change', reply)
-    reply()
   } else if (kind === CLIENT_COMMAND.PORT) {
     deliverPort(value)
   }
@@ -184,5 +171,4 @@ const directory = await root.getDirectoryHandle('repositories', {create: true})
 const blood = await mount(module, directory, imports)
 
 // Blood draws the page, then waits here for events until it closes.
-const mobile = matchMedia('(max-width:680px),(max-height:480px)').matches
-await blood.run(mobile ? 1 : 0)
+await blood.run()

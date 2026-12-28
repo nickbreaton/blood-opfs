@@ -16,25 +16,6 @@ priv fn prefix_text(text: str, length: u64) -> str {
     if text.len() <= length { text.clone() } else { text[0..length].clone() }
 }
 
-priv fn contains_file(files: Vec<str>, path: str) -> bool {
-    for i in 0..files.len() {
-        if files[i] == path { return true }
-    }
-    false
-}
-
-priv fn is_readme_name(path: str) -> bool {
-    let lower = std.text.ascii_lower_str(path)
-    lower == "readme" || lower == "readme.md"
-}
-
-priv fn default_preview_path(files: Vec<str>) -> str {
-    for i in 0..files.len() {
-        if is_readme_name(files[i].clone()) { return files[i].clone() }
-    }
-    if files.len() > 0u64 { files[0].clone() } else { "" }
-}
-
 /// Accept abbreviated hashes down to four digits or a full 40-digit SHA-1.
 priv fn is_commit_hash_prefix(hash: str) -> bool {
     if hash.len() < 4u64 || hash.len() > 40u64 { return false }
@@ -50,9 +31,8 @@ priv fn history_summary(sha: str, count: u64) -> str {
     "Current ${prefix_text(sha, 8u64)} · $count recent commits."
 }
 
-/// Switches the workspace to one repository and restores its saved/default file.
-priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
+/// Switches to one repository and shows its top-level files.
+priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     let found_idx = find_repo_index(state, id) ?? return
     if state.current_id != id {
         if current_index(state) is .Some(previous) {
@@ -63,29 +43,34 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
     }
     state.browse = true
     state.status = ""
+    close_file(mut state, mut cmds)
+    scroll_tree_to_top(mut cmds)
+    state.tree = [TreeItem { name: "", path: "", is_dir: true }]
+    open_folder(mut state, 0u64)
+}
+
+/// Reads a folder's children the first time it opens. The top level is `tree[0]`.
+priv fn open_folder(mut state: AppState, index: u64) needs { std.sys.Fs } {
+    state.tree_revision += 1u64
+    let children = match read_directory(state.current_id, state.tree[index].path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            state.status = message
+            return
+        }
+    }
+    state.tree[index].loaded = true
+    state.tree[index].first_child = state.tree.len()
+    for child in children { state.tree.push(child.clone()) }
+    state.tree[index].last_child = state.tree.len()
+}
+
+priv fn close_file(mut state: AppState, mut cmds: web.Cmds<Msg>) {
+    state.preview_revision += 1u64
     state.active_path = ""
-    state.marked_path = ""
     state.preview = Preview.none()
     state.preview_size = 0u64
     clear_preview_image(mut cmds)
-    scroll_tree_to_top(mut cmds)
-    let saved = state.repos[found_idx].last_path.clone()
-    let has_saved = !saved.is_empty() && contains_file(state.repos[found_idx].files, saved)
-    if state.mobile == .Mobile {
-        if has_saved {
-            state.marked_path = saved.clone()
-            reveal_selected_file(mut cmds)
-        }
-        return
-    }
-    if state.mobile == .Desktop {
-        let path = if has_saved { saved.clone() } else { default_preview_path(state.repos[found_idx].files) }
-        if !path.is_empty() {
-            show_file(mut state, path, mut cmds)
-        }
-        return
-    }
-    // The media query reply has not arrived yet; hover/touch mode decides after it does.
 }
 
 priv fn open_history(mut state: AppState) {
@@ -95,7 +80,7 @@ priv fn open_history(mut state: AppState) {
     state.checkout_hash = ""
 }
 
-priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     let repo_idx = current_index(state) ?? return
     let id = state.repos[repo_idx].id.clone()
     let result = match checkout(id, hash) {
@@ -106,7 +91,6 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
         }
     }
     state.repos[repo_idx].sha = result.sha
-    state.repos[repo_idx].files = result.files
     let _ = save_repo_config(state.repos[repo_idx], true)
     state.history_open = false
     state.notice = ""
@@ -114,8 +98,7 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
 }
 
 /// Removes the pending repository directory and falls back to the next saved repo.
-priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
+priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     let id = state.current_id.clone()
     if id.is_empty() { return }
     let _ = remove_tree_best_effort(id)
@@ -124,11 +107,9 @@ priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs 
         .None => (),
     }
     state.current_id = ""
-    state.active_path = ""
-    state.marked_path = ""
-    state.preview = Preview.none()
-    state.preview_size = 0u64
-    clear_preview_image(mut cmds)
+    state.tree = []
+    state.tree_revision += 1u64
+    close_file(mut state, mut cmds)
     state.status = ""
     if state.repos.len() > 0u64 {
         let next_id = state.repos[0].id.clone()

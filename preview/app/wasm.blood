@@ -18,10 +18,9 @@ priv shareable extern service Page {
 /// Runs for as long as the page is open, so every event shares one filesystem.
 /// Swap `opfs.Fs` for `std.sys.MemFs` to keep repositories in memory until refresh.
 @export("run")
-pub fn run(mobile: u32) {
+pub fn run() {
     provide { opfs.Fs, Images, Http, Page } {
-        let state = AppState { mobile: if mobile == 1u32 { .Mobile } else { .Desktop } }
-        let island = web.IslandHost.new<AppState, Msg>(move state)
+        let island = web.IslandHost.new<AppState, Msg>(AppState {})
         // Patches vary in size, so read them from the island instead of a fixed buffer.
         let unused: Vec<u8> = []
 

@@ -140,15 +140,11 @@ const TEXT_LIMIT_MIB: u64 = 2u64
 const IMAGE_LIMIT_MIB: u64 = 16u64
 const BYTES_PER_MIB: u64 = 1024u64 * 1024u64
 
-/// Loads one file through Git, updates the saved selection, and prepares its preview.
+/// Loads one file through Git and prepares its preview.
 priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
-    let repo_idx = match current_index(state) {
-        .Some(i) => i,
-        .None => return,
-    }
-    let id = state.repos[repo_idx].id.clone()
-    let bytes = match read_file(id, path) {
+    state.tree_revision += 1u64 // The selected file is highlighted.
+    state.preview_revision += 1u64
+    let bytes = match read_file(state.current_id, path) {
         .Ok(value) => value,
         .Err(message) => {
             state.status = message
@@ -156,19 +152,13 @@ priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs
         }
     }
     let size = bytes.len()
-    if state.repos[repo_idx].last_path != path {
-        state.repos[repo_idx].last_path = path.clone()
-        let _ = save_repo_config(state.repos[repo_idx], true)
-    }
     state.browse = false
     state.status = ""
     state.active_path = path.clone()
-    state.marked_path = path.clone()
     state.preview_size = size
     clear_preview_image(mut cmds)
     scroll_preview_to_top(mut cmds)
     show_path_end(mut cmds)
-    reveal_selected_file(mut cmds)
     let mime = image_mime(path)
     if mime is .Some(kind) {
         if size > IMAGE_LIMIT_MIB * BYTES_PER_MIB {

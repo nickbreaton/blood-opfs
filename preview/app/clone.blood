@@ -92,13 +92,11 @@ priv fn install_clone(mut state: AppState, id: str, url: str, pack: DownloadedPa
     let created = Manifest {
         name: repo_name_from_url(url),
         id: id.clone(),
-        last_path: "",
         url: url.clone(),
         branch: result.branch,
         depth: CLONE_DEPTH,
         sha: result.sha,
         tip: result.tip,
-        files: result.files,
         commits: result.commits,
     }
     state.repos.insert(0u64, move created) catch { NotFound { .. } => return }
