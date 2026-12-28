@@ -42,7 +42,7 @@ Only the top level is read when a repository opens. The first click on a folder 
 
 [clone.blood](app/clone.blood) downloads a repository in steps, so the browser can paint between them and a stopped clone can continue.
 
-1. **History:** [http.blood](app/http.blood) asks for the latest ten commits and their folders, without file contents. It goes through a public CORS proxy.
+1. **History:** [http.blood](app/http.blood) asks for the latest ten commits and their folders, without file contents. Git servers refuse requests from other websites, so these go through this example's own server.
 2. **Files:** [pack.blood](app/pack.blood) reads those folders to find which files are missing. The clone then requests them 500 at a time.
 3. **Index:** the finished packs are joined into one, and Blood writes the index its Git library needs.
 
@@ -65,4 +65,4 @@ Blood Web's own `Cmds.fetch` decodes the whole reply as text, which would corrup
 
 The views, messages and patches are standard Blood Web. The event loop is specific to this example. Blood Web's own `mountWasm` calls short exports instead, and only accepts modules without imports.
 
-The native [server](server/main.blood) serves static assets. It never opens a repository.
+The native [server](server/main.blood) serves static assets and streams Git requests under `/git/` to the real host. It never opens a repository.

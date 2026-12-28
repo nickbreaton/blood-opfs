@@ -2,7 +2,8 @@
 /// at once while the page stays usable. Packs go straight into files.
 namespace viewer
 
-const CORS_PROXY_PREFIX: str = "https://cors.isomorphic-git.org/"
+/// The preview server forwards these requests, because Git servers refuse other websites.
+const GIT_PROXY: str = "/git/"
 const SHA1_HEX_LENGTH: u64 = 40u64
 
 /// Event kinds app.js uses for replies. Blood Web's own kinds are much lower.
@@ -120,7 +121,7 @@ priv fn parse_remote_branch(refs: str) -> Option<RemoteBranch> {
 // Requests
 // ---------------------------------------------------------------------------
 
-priv fn proxied(url: str) -> str { "$CORS_PROXY_PREFIX${url[8u64..url.len()]}" }
+priv fn proxied(url: str) -> str { "$GIT_PROXY${url[8u64..url.len()]}" }
 
 pub fn request_branches(id: u32, url: str) needs { Http } {
     Http.start(id, std.bytes.of_str("${proxied(url)}/info/refs?service=git-upload-pack").view_of(), std.bytes.of_str("{\"credentials\":\"omit\"}").view_of(), std.bytes.of_str("").view_of())

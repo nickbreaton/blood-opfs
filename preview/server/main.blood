@@ -1,29 +1,32 @@
-/// Tiny static file server for the preview, written in Blood on `pkg/http`.
+/// Serves the preview's files and forwards its Git downloads, written in Blood on `pkg/http`.
 /// Run from `preview/` (or pass a directory as the first argument); listens on 127.0.0.1:5192.
 namespace preview_server
 
 const PORT: u16 = 5192u16
 
-/// Serves only the browser assets the preview needs, with explicit MIME types.
-priv layer StaticFiles(public_dir: str): http.App needs { std.sys.Fs } {
+/// Serves only the browser assets the preview needs, and Git requests under `/git/`.
+priv layer Preview(public_dir: str): http.Exchange needs { std.sys.Fs } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add(.Get, "/", 0u32)?
         routes.add(.Get, "/app.js", 1u32)?
         routes.add(.Get, "/app.wasm", 2u32)?
         routes.add(.Get, "/blood-dom.js", 3u32)?
         routes.add(.Get, "/opfs.blood.js", 4u32)?
+        routes.add(.Get, "/git/*url", 5u32)?
+        routes.add(.Post, "/git/*url", 6u32)?
     }
 
-    fn handle(mut request: http.Request) -> http.Response {
-        if http.unmatched_response(request) is .Some(answer) { return answer }
-        match request.route_id {
+    fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(request) is .Some(answer) { return .Reply(answer) }
+        if meta.route_id >= 5u32 { return forward_git(request) }
+        .Reply(match meta.route_id {
             0u32 => serve_file(public_dir, "index.html", "text/html; charset=utf-8"),
             1u32 => serve_file(public_dir, "app.js", "text/javascript; charset=utf-8"),
             2u32 => serve_file(public_dir, "app.wasm", "application/wasm"),
             3u32 => serve_file(public_dir, "blood-dom.js", "text/javascript; charset=utf-8"),
             4u32 => serve_file(public_dir, "opfs.blood.js", "text/javascript; charset=utf-8"),
             _ => http.Response.status(404u16),
-        }
+        })
     }
 }
 
@@ -33,13 +36,47 @@ priv fn serve_file(public_dir: str, filename: str, content_type: str) -> http.Re
     http.Response.bytes(200u16, bytes).with_content_type(content_type)
 }
 
+/// Git servers do not allow requests from other websites' pages, so the page asks this server.
+/// `/git/github.com/org/repo.git/...` becomes `https://github.com/org/repo.git/...`.
+/// The reply streams through without being held in memory.
+priv fn forward_git(request: http.Request) -> http.Outcome {
+    let path = std.text.from_utf8_lossy(request.path())
+    let url = "https://${path[5u64..path.len()]}"
+    let upstream = if request.method() == .Get && url.ends_with("/info/refs") {
+        http.ClientRequest.get("$url?service=git-upload-pack")
+    } else if request.method() == .Post && url.ends_with("/git-upload-pack") {
+        http.ClientRequest.post(url).with_bytes_body(request.body_bytes().to_vec())
+    } else {
+        // Only clones and fetches, so this is not a proxy for the whole web.
+        return .Reply(http.Response.status(404u16))
+    }
+    try {
+        for name in ["Content-Type", "Accept"] {
+            if request.header(name) is .Some(value) { upstream = upstream.with_header(name, value)? }
+        }
+        // Some servers only answer clients that look like Git.
+        upstream = upstream.with_header("User-Agent", "git/blood-preview")?
+    } catch {
+        problem => return .Reply(http.Response.text(400u16, std.text.show(problem)))
+    }
+    .Pipe { upstream: upstream.with_timeout(http.ClientTimeout.streaming()) }
+}
+
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let public_dir = if args.len() > 1u64 { args[1].clone() } else { "public" }
-        provide { StaticFiles(public_dir) } {
+        provide {
+            http.DnsLookup,
+            http.PipeLane.Live(http.PipeConfig {}),
+            // Server features this example does not use.
+            http.WorkerLane.None, http.SseHub.None, http.Ticker.None,
+            Preview(public_dir),
+        } {
             std.sys.Stdio.write_out("http://127.0.0.1:${PORT}/\n")?
-            http.serve(PORT)?
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT })?
+            handle.release()
+            server.run()?
         }
     }
 }
