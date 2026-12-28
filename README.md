@@ -89,6 +89,21 @@ try {
 
 A session keeps idle sync access handles open across mounts (up to 64 by default; pass `{maxOpenFiles}` to change it), flushes and releases every descriptor at the end of each run, and evicts idle handles on removal, rename, or cache pressure. Use one session per root and call `session.close()` before deleting its directory from outside the session.
 
+For a long-lived SPA or worker instance, open one instance instead of mounting per call:
+
+```js
+const instance = await openInstance(module, root, { persist: true })
+try {
+  const handle = await instance.invoke(instance.api.open_app)
+  await instance.invoke(instance.api.handle_event, handle)
+  instance.endRun() // release descriptor state after each top-level call
+} finally {
+  instance.close()
+}
+```
+
+`openInstance` returns `{ api, invoke, endRun, close }`. Pass extra host imports as `{ imports: { envImport: fn } }`; JSPI-suspending imports must be wrapped with `WebAssembly.Suspending`. Keep calls serial, call `endRun()` after each top-level call, and call `close()` only when the worker shuts down. The preview uses this to host its Blood Web app in one dedicated worker.
+
 ## Fs coverage
 
 The package implements the `std.sys.Fs` surface used by Blood applications:
@@ -107,18 +122,15 @@ Once a descriptor is open, descriptor reads, writes, truncation, sync, cached st
 
 Renames use `FileSystemHandle.move()` when the target does not exist and the browser exposes it. Rename-over-existing and browsers without `move` fall back to chunked copy plus delete, which is not atomic. Descriptor handles are cached for one `mount` call, or across calls sharing an `openSession()` session, and handles are opened eagerly on `open`. OPFS synchronous access handles require a dedicated worker. The current implementation is not intended for native or Node environments.
 
-## Tests
+## Checks and preview
 
-The preview directory contains browser tests for both the filesystem layer and the Git viewer:
+From the repository root:
 
 ```sh
-cd preview
-bun install
-bun run build
-bun run test              # Chrome preview smoke test
-WEBKIT=1 bun run test     # mobile WebKit preview smoke test
-bun run test:fs           # direct OPFS std.sys.Fs tests in Chrome (session and stateless mounts)
-bun run test:fs:webkit    # direct OPFS std.sys.Fs tests in mobile WebKit
+blood check
+blood lint
+sh preview/build.sh
+cd preview && ./serve
 ```
 
-See [preview](preview/) for the repository viewer that exercises Blood's Git store over this filesystem.
+`sh preview/build.sh` builds the Blood Web repository viewer into `preview/public/`. See [preview](preview/) for the Blood Web viewer that exercises Blood's Git store and Smart HTTP transport over this filesystem.

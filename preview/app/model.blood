@@ -1,0 +1,52 @@
+/// In-memory preview data models. Defaults keep old manifests readable during migration.
+namespace viewer
+
+/// Repository metadata loaded from the repository config (`<repo-id>/git/config`).
+@derive(std.Json)
+pub struct Manifest {
+    /// Display name derived from the clone URL path, e.g. `org/repo` (host omitted).
+    @std.Json(default: true) pub name: str,
+    /// Stable directory/id under the mounted root.
+    @std.Json(default: true) pub id: str,
+    /// Normalized HTTPS clone URL.
+    @std.Json(default: true) pub url: str,
+    /// Branch fetched from the remote; empty until the first fetch reports it.
+    @std.Json(default: true) pub branch: str,
+    /// Commits requested from the remote, increased on each fetch.
+    @std.Json(default: true) pub depth: u64,
+    /// Commit currently checked out in `git/HEAD` (detached).
+    @std.Json(default: true) pub sha: str,
+    /// Newest commit known from the remote (`refs/remotes/origin/HEAD`).
+    @std.Json(default: true) pub tip: str,
+    /// Non-gitlink file paths in the checked-out tree.
+    @std.Json(default: true) pub files: Vec<str>,
+    /// Recent commits shown in the history dialog.
+    @std.Json(default: true) pub commits: Vec<Revision>,
+}
+
+pub fn Manifest.empty() -> Manifest {
+    Manifest {
+        name: "",
+        id: "",
+        url: "",
+        branch: "",
+        depth: 1u64,
+        sha: "",
+        tip: "",
+        files: [],
+        commits: [],
+    }
+}
+
+/// In-memory UI selection; persisted as preview keys in each repo config.
+@derive(std.Json)
+pub struct Selection {
+    /// Currently selected repository id, or `None` after removing the last repository.
+    @std.Json(default: true) pub current: Option<str>,
+    /// Last file path opened in each repository, keyed by repository id.
+    @std.Json(default: true) pub paths: Map<str, str>,
+}
+
+pub fn Selection.empty() -> Selection {
+    Selection { current: .None, paths: Map.new() }
+}

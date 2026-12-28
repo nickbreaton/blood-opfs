@@ -1,3 +1,4 @@
 node_modules/
-preview/public/worker.js
-preview/public/read.wasm
+preview/public/app.wasm
+preview/public/blood-dom.js
+preview/serve

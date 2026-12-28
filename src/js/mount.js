@@ -40,12 +40,12 @@ export function openSession(root, options) {
 
 // OPFS imports use JSPI. Synchronous descriptor operations return directly;
 // path operations return Promises that suspend the WASM stack until resolved.
-export async function mount(module, root, run) {
+export async function openInstance(module, root, options = {}) {
   const session = root instanceof Session ? root : null
   if (session && session.closed) throw Error('Session is closed')
   if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function')
     throw Error('The OPFS runtime requires WebAssembly JSPI (Chrome/Edge 137+, Firefox 153+, Safari 27+).')
-  const state = session ? session.state : new Directory(root,false)
+  const state = session ? session.state : new Directory(root, options.persist ?? false, options.maxOpenFiles ?? 64)
   let api
   const view = (p,n) => new Uint8Array(api.memory.buffer,p,n)
   const env = {
@@ -82,6 +82,7 @@ export async function mount(module, root, run) {
     },
     opfs_meta(i) { return i===3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : state.meta[i] }
   }
+  if (options.imports) Object.assign(env, options.imports)
   env.opfs_request = new WebAssembly.Suspending(env.opfs_request)
   api = new WebAssembly.Instance(module,{env}).exports
   api.__wasm_call_ctors?.()
@@ -94,10 +95,20 @@ export async function mount(module, root, run) {
     }
     return wrapped(...args)
   }
-  try { return await run(api,invoke) }
-  finally {
-    if (session) state.endRun()
-    else state.closeAll()
+  const endRun = () => { if (session || state.persist) state.endRun(); else state.closeAll() }
+  const close = () => state.closeAll()
+  return { api, invoke, endRun, close }
+}
+
+// Mounts a fresh instance for one run. Session roots keep idle handles across calls;
+// stateless roots close every handle when the run finishes.
+export async function mount(module, root, run) {
+  let instance
+  try {
+    instance = await openInstance(module, root, { persist: root instanceof Session })
+    return await run(instance.api, instance.invoke)
+  } finally {
+    if (instance) instance.endRun()
   }
 }
 
