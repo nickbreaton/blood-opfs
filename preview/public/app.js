@@ -138,6 +138,7 @@ const imports = {
     host.apply(bytes(ptr, len).slice())
     document.documentElement.style.visibility = 'visible'
   },
+  view_confirm: (ptr, len) => Number(confirm(text(ptr, len))),
   // Long loops call this often. It only pauses once a frame's worth of work is done.
   view_let_page_update: new WebAssembly.Suspending(() => {
     if (performance.now() - lastPause < FRAME_MS) return

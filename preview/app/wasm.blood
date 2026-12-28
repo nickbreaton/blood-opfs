@@ -11,6 +11,8 @@ priv shareable extern service Page {
     fn id() -> u32 = "view_event_id"
     fn take(mut payload: [u8]) = "view_event_take"
     fn patch(bytes: [u8]) = "view_patch"
+    /// Shows the browser's own confirmation. Returns 1 for OK and 0 for Cancel.
+    fn confirm(question: [u8]) -> u32 = "view_confirm"
     /// Call this in long loops so the page can paint and scroll.
     fn let_page_update() = "view_let_page_update"
 }

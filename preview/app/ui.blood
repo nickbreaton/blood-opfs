@@ -14,8 +14,6 @@ pub enum Msg {
     SelectRepo
     Files
     Remove
-    ConfirmRemoval
-    CancelRemoval
     ImageFailed
     OpenFile(u64)
     OpenFolder(u64)
@@ -69,7 +67,6 @@ pub struct AppState {
     /// Number of the next clone.
     pub next_id: u32 = 1u32,
     pub clones: Vec<CloneJob> = [],
-    pub confirming_removal: bool = false,
 }
 
 /// Restores the saved repositories and shows the current one.
@@ -133,16 +130,6 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
         }
         .Remove => {
             if state.current_id.is_empty() { return false }
-            state.confirming_removal = true
-            true
-        }
-        .CancelRemoval => {
-            state.confirming_removal = false
-            true
-        }
-        .ConfirmRemoval => {
-            if !state.confirming_removal { return false }
-            state.confirming_removal = false
             state.action = .Delete
             false
         }
@@ -214,8 +201,6 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
         .Port(port) => {
             if port.id == "historyDialog" && port.event == "cancel" {
                 cmds.send(Msg.CloseHistory)
-            } else if port.id == "removeDialog" && port.event == "cancel" {
-                cmds.send(Msg.CancelRemoval)
             } else if port.id == "preview" && port.event == "error" && port.data == state.preview.image_url {
                 cmds.send(Msg.ImageFailed)
             }

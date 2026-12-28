@@ -327,26 +327,6 @@ priv fn draw_empty_state(state: AppState, visible: bool, mut view: web.View<Msg>
     view.close()
 }
 
-priv fn draw_remove_dialog(state: AppState, repo: Manifest, mut view: web.View<Msg>) {
-    let _ = view.open("dialog")
-    view.id("removeDialog")
-    view.hook("modal")
-    view.attr("data-visible", if state.confirming_removal { "true" } else { "false" })
-    view.aria_label("Remove repository")
-    let _ = view.open("p")
-    view.text("Remove the local copy of ${repo.name}?")
-    view.close()
-    let _ = view.open("button")
-    view.on_click(Msg.CancelRemoval)
-    view.text("Cancel")
-    view.close()
-    let _ = view.open("button")
-    view.on_click(Msg.ConfirmRemoval)
-    view.text("Remove local copy")
-    view.close()
-    view.close()
-}
-
 priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
     let _ = view.open("dialog")
     view.id("historyDialog")
@@ -407,7 +387,6 @@ pub fn draw(state: AppState, mut view: web.View<Msg>) {
     draw_header(state, mut view)
     draw_empty_state(state, !has_repo, mut view)
     draw_workspace(state, has_repo, repo, mut view)
-    draw_remove_dialog(state, repo, mut view)
     draw_toasts(state, mut view)
     draw_history_dialog(state, has_repo, repo, mut view)
 }

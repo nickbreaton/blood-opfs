@@ -46,8 +46,7 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
         state.current_id = id.clone()
         let _ = save_repo_config(state.repos[found_idx], true)
     }
-    // Dialogs are about the repository that was open before.
-    state.confirming_removal = false
+    // The dialog is about the repository that was open before.
     state.history_open = false
     state.browse = true
     state.status = ""
@@ -130,10 +129,12 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
     state.browse = browse
 }
 
-/// Removes the pending repository directory and falls back to the next saved repo.
-priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+/// Asks first, then deletes the open repository and shows the next saved one.
+priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Page } {
     let id = state.current_id.clone()
     if id.is_empty() { return }
+    let question = "Remove the local copy of ${current_repo_name(state)}?"
+    if Page.confirm(std.bytes.of_str(question).view_of()) == 0u32 { return }
     let _ = remove_tree_best_effort(id)
     match find_repo_index(state, id) {
         .Some(i) => { let _ = state.repos.remove(i) catch { NotFound { .. } => Manifest.empty() } },
