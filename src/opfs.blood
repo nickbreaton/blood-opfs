@@ -1,8 +1,14 @@
 namespace opfs
 
+/// Direct WASM imports from opfs.blood.js. Blood passes each slice as a
+/// pointer and byte count. Requests return a result or a negative IO status.
 priv shareable extern service Host {
+    /// data holds write bytes or a destination path. fd selects an open file.
+    /// at holds flags, offset or truncate size. len limits reads.
     fn request(op: [u8], path: [u8], data: [u8], fd: i32, at: u64, len: u64) -> i64 = "opfs_request"
+    /// Copy the pending request's output into caller-owned storage.
     fn take(mut data: [u8]) = "opfs_take"
+    /// Fields are kind (0), modification time in ns (1), inode (2) and nonce (3).
     fn meta(field: i32) -> i64 = "opfs_meta"
 }
 
@@ -79,9 +85,9 @@ priv fn rename_path(from: str, to: str) needs { Host } fails { std.sys.IoError }
 }
 
 
-pub bundle Fs = { Host, Opfs }
+pub bundle Fs = { Host, Live }
 
-priv layer Opfs: std.sys.Fs needs { Host } {
+priv layer Live: std.sys.Fs needs { Host } {
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { load("read",path,0)? }
     fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { .None }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let _ = fetch("read",path,0,0,0,mut into)? }

@@ -1,8 +1,7 @@
-/// Repository configuration, workspace selection and legacy migrations.
+/// Restore bare repositories and cache their file lists and history in Git config.
 ///
 /// OPFS stores only repositories: each `<id>/git` is a bare-style Git directory. Display
-/// metadata lives in that repository's Git config and standard remote-tracking refs, never
-/// in sidecar files beside the repository.
+/// metadata lives in that repository's Git config and standard remote-tracking refs.
 namespace viewer
 
 // ---------------------------------------------------------------------------
@@ -14,12 +13,10 @@ pub struct RepoConfig {
     pub depth: u64,
     pub last_path: str,
     pub current: bool,
-    /// Cached file list so a page refresh does not have to decode the Git tree.
+    /// Cached so a page refresh does not have to decode the Git tree.
     pub files: Vec<str>,
-    pub has_files: bool,
     /// Cached recent commits so opening the commit dialog needs no pack traversal.
     pub commits: Vec<Revision>,
-    pub has_commits: bool,
 }
 
 pub fn RepoConfig.default() -> RepoConfig {
@@ -29,9 +26,7 @@ pub fn RepoConfig.default() -> RepoConfig {
         last_path: "",
         current: false,
         files: [],
-        has_files: false,
         commits: [],
-        has_commits: false,
     }
 }
 
@@ -77,10 +72,8 @@ pub fn read_repo_config(id: str) -> RepoConfig needs { std.sys.Fs } {
                 config.current = value == "1" || value == "true"
             } else if key == "files" {
                 config.files = std.json.decode<Vec<str>>(value) catch { std.json.Bad { .. } => continue }
-                config.has_files = true
             } else if key == "commits" {
                 config.commits = std.json.decode<Vec<Revision>>(value) catch { std.json.Bad { .. } => continue }
-                config.has_commits = true
             }
         }
     }
@@ -93,23 +86,21 @@ pub fn write_repo_config(id: str, config: RepoConfig) -> bool needs { std.sys.Fs
     let git_dir = "$id/git"
     std.sys.Fs.make_dir_all(git_dir) catch { std.sys.IoError { .. } => return false }
     let current_value = if config.current { "1" } else { "0" }
-    let files_json = if config.has_files { std.json.encode(config.files) } else { "null" }
-    let commits_json = if config.has_commits { std.json.encode(config.commits) } else { "null" }
+    let files_json = std.json.encode(config.files)
+    let commits_json = std.json.encode(config.commits)
     let text = "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = ${config.url}\n[preview]\n\tdepth = ${config.depth}\n\tlastPath = ${config.last_path}\n\tcurrent = ${current_value}\n\tfiles = ${files_json}\n\tcommits = ${commits_json}\n"
     std.sys.Fs.write("$git_dir/config", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return false }
     true
 }
 
-pub fn save_repo_config(repo: Manifest, last_path: str, current: bool) -> bool needs { std.sys.Fs } {
+pub fn save_repo_config(repo: Manifest, current: bool) -> bool needs { std.sys.Fs } {
     write_repo_config(repo.id, RepoConfig {
         url: repo.url.clone(),
         depth: repo.depth,
-        last_path: last_path.clone(),
+        last_path: repo.last_path.clone(),
         current: current,
         files: repo.files.clone(),
-        has_files: true,
         commits: repo.commits.clone(),
-        has_commits: !repo.commits.is_empty(),
     })
 }
 
@@ -185,164 +176,39 @@ pub fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-pub fn remove_file_best_effort(path: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.remove(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return true,
-        std.sys.IoError { .. } => return false,
-    }
-    true
-}
-
-/// Legacy preview versions kept `selection.json` at the root.
-priv fn read_legacy_selection() -> Selection needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("selection.json") catch {
-        std.sys.IoError { .. } => return Selection.empty(),
-        std.Malformed { .. } => return Selection.empty(),
-    }
-    let selection = std.json.decode<Selection>(text) catch {
-        std.json.Bad { .. } => return Selection.empty(),
-    }
-    selection
-}
-
-// ---------------------------------------------------------------------------
-// Legacy preview migration
-// ---------------------------------------------------------------------------
-
-priv fn is_pack_filename(name: str) -> bool {
-    if name.len() != 49u64 || !name.starts_with("pack-") { return false }
-    if !name.ends_with(".idx") && !name.ends_with(".pack") { return false }
-    for i in 5u64..45u64 {
-        let byte = name.byte(i)
-        let hex = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
-        if !hex { return false }
-    }
-    true
-}
-
-/// Old manifests stored a display name instead of the clone URL.
-priv fn legacy_clone_url(name: str) -> str {
-    let parts = name.split("/")
-    let first = parts[0].clone()
-    if name.contains(".git/") || (first.contains(".") && parts.len() > 2u64) {
-        "https://${name}.git"
-    } else {
-        "https://github.com/${name}.git"
-    }
-}
-
-/// Copies one validated legacy pack/index file; a rejected file is skipped.
-/// Older previews stored the original `.git` packs under `<id>/repo/.git`; copy them once.
-priv fn migrate_legacy_packs(id: str) needs { std.sys.Fs } {
-    let packs = "$id/repo/.git/objects/pack"
-    let entries = std.sys.Fs.list(packs) catch { std.sys.IoError { .. } => return }
-    for entry in entries {
-        let name = entry.name.clone()
-        if entry.kind != .File || !is_pack_filename(name) { continue }
-        let bytes = std.sys.Fs.read("$packs/$name") catch { std.sys.IoError { .. } => continue }
-        copy_legacy_pack_file("$id/git", name, bytes) ?? continue
-    }
-}
-
-/// Converts an old `<id>/manifest.json` repository into config + refs inside `<id>/git`,
-/// then removes the manifest and any legacy payload directory.
-priv fn migrate_manifest_repo(id: str, manifest: Manifest, legacy: Selection) needs { std.sys.Fs } {
-    let url = if manifest.url.is_empty() {
-        migrate_legacy_packs(id)
-        legacy_clone_url(manifest.name)
-    } else {
-        manifest.url.clone()
-    }
-    let branch = if manifest.branch.is_empty() { "main" } else { manifest.branch.clone() }
-    let tip = if manifest.tip.is_empty() { manifest.sha.clone() } else { manifest.tip.clone() }
-    if !manifest.sha.is_empty() {
-        write_ref_file("$id/git", "HEAD", manifest.sha) catch { std.sys.IoError { .. } => return }
-    }
-    if !tip.is_empty() { let _ = write_origin_refs("$id/git", tip, branch) }
-    let last_path = legacy.paths.get_cloned_str(id) ?? ""
-    let current = match legacy.current { .Some(current_id) => current_id == id, .None => false }
-    let _ = write_repo_config(id, RepoConfig {
-        url: url,
-        depth: if manifest.depth == 0u64 { 1u64 } else { manifest.depth },
-        last_path: last_path,
-        current: current,
-        files: manifest.files.clone(),
-        has_files: !manifest.files.is_empty(),
-        commits: manifest.commits.clone(),
-        has_commits: !manifest.commits.is_empty(),
-    })
-    let _ = remove_file_best_effort("$id/manifest.json")
-    let _ = remove_tree_best_effort("$id/repo")
-}
-
-// ---------------------------------------------------------------------------
-// Workspace loading
-// ---------------------------------------------------------------------------
-
 pub struct LoadedWorkspace {
     pub repos: Vec<Manifest>,
-    pub selection: Selection,
+    pub current_id: str,
 }
 
-/// Loads every repository directory under the OPFS root and migrates legacy sidecar data.
+/// Loads every repository directory under the OPFS root.
 pub fn load_workspace() -> LoadedWorkspace needs { std.sys.Fs } {
-    let legacy = read_legacy_selection()
     let repos: Vec<Manifest> = []
-    let selection = Selection.empty()
+    let current_id = ""
     let entries = std.sys.Fs.list("/") catch { std.sys.IoError { .. } => return LoadedWorkspace {
         repos: repos,
-        selection: selection,
+        current_id: current_id,
     } }
     for entry in entries {
         if entry.kind != .Dir { continue }
         let id = entry.name.clone()
-        let has_manifest = std.sys.Fs.exists("$id/manifest.json") catch { std.sys.IoError { .. } => false }
-        if has_manifest {
-            let text = std.sys.Fs.read_text("$id/manifest.json") catch {
-                std.sys.IoError { .. } => continue,
-                std.Malformed { .. } => continue,
-            }
-            let decoded = std.json.decode<Manifest>(text) catch { std.json.Bad { .. } => continue }
-            let old = decoded
-            if old.id.is_empty() { old.id = id.clone() }
-            if old.depth == 0u64 { old.depth = 1u64 }
-            migrate_manifest_repo(id, old, legacy)
-        }
         let config = read_repo_config(id)
         if config.url.is_empty() { continue }
         let snapshot = repo_metadata(id) ?? continue
-        let files = if config.has_files {
-            config.files.clone()
-        } else {
-            let files_from_tree = list_files(id) ?? continue
-            let cached = RepoConfig {
-                url: config.url.clone(),
-                depth: config.depth,
-                last_path: config.last_path.clone(),
-                current: config.current,
-                files: files_from_tree.clone(),
-                has_files: true,
-                commits: config.commits.clone(),
-                has_commits: config.has_commits,
-            }
-            let _ = write_repo_config(id, cached)
-            files_from_tree
-        }
         let repo = Manifest {
             name: repo_name_from_url(config.url),
+            last_path: config.last_path,
             id: id.clone(),
             url: config.url,
             branch: snapshot.branch,
             depth: config.depth,
             sha: snapshot.sha,
             tip: snapshot.tip,
-            files: files,
-            commits: if config.has_commits { config.commits.clone() } else { [] },
+            files: config.files,
+            commits: config.commits,
         }
-        if !config.last_path.is_empty() { selection.paths.insert(id.clone(), config.last_path) }
-        if config.current { selection.current = .Some(id.clone()) }
+        if config.current { current_id = id.clone() }
         repos.push(repo)
     }
-    let _ = remove_file_best_effort("selection.json")
-    LoadedWorkspace { repos: repos, selection: selection }
+    LoadedWorkspace { repos: repos, current_id: current_id }
 }

@@ -1,0 +1,137 @@
+/// Open, switch, check out and remove saved repositories.
+namespace viewer
+
+priv fn current_index(state: AppState) -> Option<u64> {
+    find_repo_index(state, state.current_id)
+}
+
+priv fn find_repo_index(state: AppState, id: str) -> Option<u64> {
+    for i in 0..state.repos.len() {
+        if state.repos[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn prefix_text(text: str, length: u64) -> str {
+    if text.len() <= length { text.clone() } else { text[0..length].clone() }
+}
+
+priv fn contains_file(files: Vec<str>, path: str) -> bool {
+    for i in 0..files.len() {
+        if files[i] == path { return true }
+    }
+    false
+}
+
+priv fn is_readme_name(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower == "readme" || lower == "readme.md"
+}
+
+priv fn default_preview_path(files: Vec<str>) -> str {
+    for i in 0..files.len() {
+        if is_readme_name(files[i].clone()) { return files[i].clone() }
+    }
+    if files.len() > 0u64 { files[0].clone() } else { "" }
+}
+
+/// Accept abbreviated hashes down to four digits or a full 40-digit SHA-1.
+priv fn is_commit_hash_prefix(hash: str) -> bool {
+    if hash.len() < 4u64 || hash.len() > 40u64 { return false }
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn history_summary(sha: str, count: u64) -> str {
+    "Current ${prefix_text(sha, 8u64)} · $count recent commits."
+}
+
+/// Switches the workspace to one repository and restores its saved/default file.
+priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
+    let found_idx = find_repo_index(state, id) ?? return
+    if state.current_id != id {
+        if current_index(state) is .Some(previous) {
+            let _ = save_repo_config(state.repos[previous], false)
+        }
+        state.current_id = id.clone()
+        let _ = save_repo_config(state.repos[found_idx], true)
+    }
+    state.browse = true
+    state.status = ""
+    state.active_path = ""
+    state.marked_path = ""
+    state.preview = Preview.none()
+    state.preview_size = 0u64
+    clear_preview_image(mut cmds)
+    scroll_tree_to_top(mut cmds)
+    let saved = state.repos[found_idx].last_path.clone()
+    let has_saved = !saved.is_empty() && contains_file(state.repos[found_idx].files, saved)
+    if state.mobile == .Mobile {
+        if has_saved {
+            state.marked_path = saved.clone()
+            reveal_selected_file(mut cmds)
+        }
+        return
+    }
+    if state.mobile == .Desktop {
+        let path = if has_saved { saved.clone() } else { default_preview_path(state.repos[found_idx].files) }
+        if !path.is_empty() {
+            show_file(mut state, path, mut cmds)
+        }
+        return
+    }
+    // The media query reply has not arrived yet; hover/touch mode decides after it does.
+}
+
+priv fn open_history(mut state: AppState) {
+    let index = current_index(state) ?? return
+    state.notice = history_summary(state.repos[index].sha, state.repos[index].commits.len())
+    state.history_open = true
+    state.checkout_hash = ""
+}
+
+priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    let repo_idx = current_index(state) ?? return
+    let id = state.repos[repo_idx].id.clone()
+    let result = match checkout(id, hash) {
+        .Ok(value) => value,
+        .Err(message) => {
+            state.notice = message
+            return
+        }
+    }
+    state.repos[repo_idx].sha = result.sha
+    state.repos[repo_idx].files = result.files
+    let _ = save_repo_config(state.repos[repo_idx], true)
+    state.history_open = false
+    state.notice = ""
+    show_repo(mut state, id, mut cmds)
+}
+
+/// Removes the pending repository directory and falls back to the next saved repo.
+priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
+    let id = state.current_id.clone()
+    if id.is_empty() { return }
+    let _ = remove_tree_best_effort(id)
+    match find_repo_index(state, id) {
+        .Some(i) => { let _ = state.repos.remove(i) catch { NotFound { .. } => Manifest.empty() } },
+        .None => (),
+    }
+    state.current_id = ""
+    state.active_path = ""
+    state.marked_path = ""
+    state.preview = Preview.none()
+    state.preview_size = 0u64
+    clear_preview_image(mut cmds)
+    state.status = ""
+    if state.repos.len() > 0u64 {
+        let next_id = state.repos[0].id.clone()
+        show_repo(mut state, next_id, mut cmds)
+    }
+}

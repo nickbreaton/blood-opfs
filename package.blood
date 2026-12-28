@@ -1,5 +1,5 @@
 Package {
     name: "opfs"
     src: "src"
-    ffi: Ffi { symbols: ["opfs_*"], common: Link { c_sources: ["src/host.c"] } }
+    ffi: Ffi { symbols: ["opfs_*"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

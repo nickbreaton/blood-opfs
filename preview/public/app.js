@@ -7,23 +7,10 @@ const HOST_NOTIFY = Object.freeze({TIMEOUT: 2, MEDIA: 7})
 const decoder = new TextDecoder()
 const initialMobile = matchMedia('(max-width:680px),(max-height:480px)').matches
 const worker = new Worker(`worker.js?mobile=${initialMobile ? '1' : '0'}`, {type: 'module'})
-const post = (message) => worker.postMessage(message)
+const postEvent = (slot, kind, payload) => worker.postMessage({type: 'event', slot, payload})
+const postNotify = (kind, reqId, payload = '') => worker.postMessage({type: 'notify', kind, reqId, payload})
 let resolveFirstPatch
 const firstPatchApplied = new Promise((resolve) => { resolveFirstPatch = resolve })
-
-const postEvent = (slot, kind, payload) => post({type: 'event', slot, kind, payload})
-
-function replyToMediaQuery(reqId, queryText) {
-  const query = matchMedia(queryText)
-  const reply = () => post({
-    type: 'notify',
-    kind: HOST_NOTIFY.MEDIA,
-    reqId,
-    payload: query.matches ? '1' : '0',
-  })
-  reply()
-  query.addEventListener?.('change', reply)
-}
 
 function releaseImage(image) {
   const url = image.getAttribute('src')
@@ -72,8 +59,7 @@ window.__bw_hooks = {
 
 // createHost applies DOM patches. The worker adapter routes Cmds.port
 // to the target element after the patch, as mountWasm does on the main thread.
-function deliverPort(payload) {
-  const message = decoder.decode(payload)
+function deliverPort(message) {
   const separator = message.indexOf('\n')
   const element = document.getElementById(message.slice(0, separator))
   const data = message.slice(separator + 1)
@@ -95,57 +81,25 @@ function deliverPort(payload) {
 }
 
 function handleClientCommand(kind, reqId, payload) {
-  switch (kind) {
-    case CLIENT_COMMAND.TIMEOUT: {
-      const milliseconds = Number(decoder.decode(payload))
-      setTimeout(() => post({type: 'notify', kind: HOST_NOTIFY.TIMEOUT, reqId, payload: ''}), milliseconds)
-      break
-    }
-    case CLIENT_COMMAND.MATCH_MEDIA:
-      replyToMediaQuery(reqId, decoder.decode(payload))
-      break
-    case CLIENT_COMMAND.PORT:
-      deliverPort(payload)
-      break
+  const value = decoder.decode(payload)
+  if (kind === CLIENT_COMMAND.TIMEOUT) {
+    setTimeout(() => postNotify(HOST_NOTIFY.TIMEOUT, reqId), Number(value))
+  } else if (kind === CLIENT_COMMAND.MATCH_MEDIA) {
+    const query = matchMedia(value)
+    const reply = () => postNotify(HOST_NOTIFY.MEDIA, reqId, query.matches ? '1' : '0')
+    query.addEventListener('change', reply)
+    reply()
+  } else if (kind === CLIENT_COMMAND.PORT) {
+    deliverPort(value)
   }
 }
 
-function formatByteCount(bytes) {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
-}
-
-// Progress text is transient host feedback while the worker's Blood call is suspended.
-// Git's upload-pack protocol does not report individual files being downloaded, so this
-// shows transfer bytes and, when available, the total/percentage of the pack response.
-function updateDownloadProgress(loaded, total) {
-  const target = document.getElementById('status-progress')
-  if (!target) return
-  let message = ` · ${formatByteCount(loaded)}`
-  if (total > 0) {
-    const percent = Math.min(100, Math.floor((loaded / total) * 100))
-    message += ` / ${formatByteCount(total)} (${percent}%)`
-  }
-  target.textContent = message
-}
-
-// Clear the host-owned text before Blood applies the next patch.
-function clearTransientProgress() {
-  const target = document.getElementById('status-progress')
-  if (target) target.textContent = ''
-}
-
-const postNotify = (kind, reqId, payload) => post({type: 'notify', kind, reqId, payload})
 const host = createHost(document.body, postEvent, document, handleClientCommand, postNotify)
 
 worker.onmessage = ({data}) => {
-  if (data.type === 'http-progress') {
-    updateDownloadProgress(data.loaded, data.total)
-    return
-  }
+  const progress = document.getElementById('status-progress')
+  if (progress) progress.textContent = data.progress ?? ''
   if (data.type !== 'patch') return
-  clearTransientProgress()
   host.apply(new Uint8Array(data.bytes))
   document.documentElement.style.visibility = 'visible'
   resolveFirstPatch()

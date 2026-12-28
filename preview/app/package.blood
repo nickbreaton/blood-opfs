@@ -19,6 +19,6 @@ Package {
     ],
     ffi: Ffi {
         symbols: ["view_*", "bw_*"],
-        common: Link { c_sources: ["host.c"] },
+        common: Link { ld_flags: ["--allow-undefined"] },
     },
 }

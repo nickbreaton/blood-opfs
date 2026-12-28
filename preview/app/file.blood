@@ -1,0 +1,202 @@
+/// Read a Git blob and prepare its text or image preview.
+namespace viewer
+
+@derive(Copy, Eq, Show)
+pub enum PreviewKind {
+    None
+    Text
+    Image
+}
+
+pub struct HighlightToken {
+    pub text: str,
+    pub class: str,
+}
+
+pub struct Preview {
+    pub kind: PreviewKind,
+    pub text: str,
+    pub image_url: str,
+    pub tokens: Vec<HighlightToken>,
+}
+
+pub fn Preview.none() -> Preview {
+    Preview { kind: .None, text: "", image_url: "", tokens: [] }
+}
+
+pub fn Preview.text(text: str) -> Preview {
+    Preview { kind: .Text, text: text.clone(), image_url: "", tokens: [] }
+}
+
+priv fn file_basename(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { start = i + 1u64 }
+    }
+    if start >= path.len() { "" } else { path[start..path.len()].clone() }
+}
+
+priv fn file_extension(path: str) -> str {
+    let name = file_basename(path)
+    let dot: u64 = 0u64
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0u64 || dot + 1u64 >= name.len() { "" } else { std.text.ascii_lower_str(name[dot + 1u64..name.len()].clone()) }
+}
+
+priv fn image_mime(path: str) -> Option<str> {
+    let ext = file_extension(path)
+    if ext == "png" { return .Some("image/png") }
+    if ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif" { return .Some("image/jpeg") }
+    if ext == "gif" { return .Some("image/gif") }
+    if ext == "webp" { return .Some("image/webp") }
+    if ext == "avif" { return .Some("image/avif") }
+    if ext == "bmp" { return .Some("image/bmp") }
+    if ext == "ico" { return .Some("image/x-icon") }
+    if ext == "svg" { return .Some("image/svg+xml") }
+    .None
+}
+
+/// Maps a file extension to a `syntax` language name. Empty means plain text.
+priv fn language_hint(path: str) -> str {
+    let ext = file_extension(path)
+    if ext == "blood" { return "blood" }
+    if ext == "rs" { return "rust" }
+    if ext == "swift" { return "swift" }
+    if ext == "kt" || ext == "kts" { return "kotlin" }
+    if ext == "ts" { return "ts" }
+    if ext == "tsx" { return "tsx" }
+    if ext == "js" { return "js" }
+    if ext == "jsx" { return "jsx" }
+    if ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" { return "typescript" }
+    if ext == "py" || ext == "py3" { return "python" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return "shell" }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return "json" }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "m" || ext == "mm" || ext == "objc" { return "c" }
+    if ext == "sql" || ext == "psql" || ext == "mysql" || ext == "sqlite" { return "sql" }
+    if ext == "yml" || ext == "yaml" || ext == "toml" { return ext }
+    if ext == "diff" || ext == "patch" { return "diff" }
+    ""
+}
+
+priv fn highlight_class(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain | .Space => "",
+        .Keyword => "tok-keyword",
+        .StringLit => "tok-string",
+        .Comment => "tok-comment",
+        .Number => "tok-number",
+        .Type => "tok-type",
+        .Function => "tok-function",
+        .Property => "tok-property",
+        .Parameter => "tok-parameter",
+        .Variable => "tok-variable",
+        .Constant => "tok-constant",
+        .Operator => "tok-operator",
+        .Punctuation => "tok-punctuation",
+        .Addition => "tok-addition",
+        .Deletion => "tok-deletion",
+        .Info => "tok-info",
+    }
+}
+
+/// Tokenizes text with the lightweight Blood `syntax` lexer, preserving every byte.
+/// Files above 512 KiB and unknown extensions fall back to a single plain text node.
+priv fn highlight_text(path: str, text: str) -> Vec<HighlightToken> {
+    let hint = language_hint(path)
+    if hint.is_empty() || text.len() > 512u64 * 1024u64 { return [] }
+    let lexer = syntax.start(hint)
+    let tokens: Vec<HighlightToken> = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        for span in spans {
+            if span.end > span.start && span.end <= line.len() {
+                tokens.push(HighlightToken {
+                    text: line[span.start..span.end].clone(),
+                    class: highlight_class(span.tone).clone(),
+                })
+            }
+        }
+        if i + 1u64 < lines.len() {
+            tokens.push(HighlightToken { text: "\n", class: "" })
+        }
+    }
+    tokens
+}
+
+priv fn has_nul_byte(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+// Cap the amount of data sent to the browser for a single file.
+const TEXT_LIMIT_MIB: u64 = 2u64
+const IMAGE_LIMIT_MIB: u64 = 16u64
+const BYTES_PER_MIB: u64 = 1024u64 * 1024u64
+
+/// Loads one file through Git, updates the saved selection, and prepares its preview.
+priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
+    let repo_idx = match current_index(state) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let id = state.repos[repo_idx].id.clone()
+    let bytes = match read_file(id, path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            state.status = message
+            return
+        }
+    }
+    let size = bytes.len()
+    if state.repos[repo_idx].last_path != path {
+        state.repos[repo_idx].last_path = path.clone()
+        let _ = save_repo_config(state.repos[repo_idx], true)
+    }
+    state.browse = false
+    state.status = ""
+    state.active_path = path.clone()
+    state.marked_path = path.clone()
+    state.preview_size = size
+    clear_preview_image(mut cmds)
+    scroll_preview_to_top(mut cmds)
+    show_path_end(mut cmds)
+    reveal_selected_file(mut cmds)
+    let mime = image_mime(path)
+    if mime is .Some(kind) {
+        if size > IMAGE_LIMIT_MIB * BYTES_PER_MIB {
+            state.preview = Preview.text("Preview limited to $IMAGE_LIMIT_MIB MiB.")
+            return
+        }
+        let url = image_url(bytes.view_of(), kind)
+        if url.is_empty() {
+            state.preview = Preview.text("Could not display image.")
+            return
+        }
+        state.preview = Preview { kind: .Image, text: "", image_url: url.clone(), tokens: [] }
+        cmds.port("preview", url)
+        return
+    }
+    if size > TEXT_LIMIT_MIB * BYTES_PER_MIB {
+        state.preview = Preview.text("Preview limited to $TEXT_LIMIT_MIB MiB.")
+        return
+    }
+    if has_nul_byte(bytes.view_of()) {
+        state.preview = Preview.text("Binary file")
+        return
+    }
+    let plain = std.text.from_utf8_lossy(bytes.view_of())
+    state.preview = Preview {
+        kind: .Text,
+        text: plain,
+        image_url: "",
+        tokens: highlight_text(path, plain),
+    }
+}

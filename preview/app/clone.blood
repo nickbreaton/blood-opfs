@@ -1,0 +1,108 @@
+/// Clone one default branch. The two stages share a single timer.
+namespace viewer
+
+/// Validates and normalizes a public HTTPS clone URL. GitHub shorthand URLs get `.git`.
+priv fn parse_repo_url(input: str) -> std.Result<str, str> {
+    let url_requirement = "Enter a public HTTPS Git URL without credentials or query parameters."
+    let parsed = std.url.parse(input.trim()) catch {
+        std.Malformed { .. } => return .Err("Invalid URL"),
+    }
+    if parsed.scheme != "https"
+        || !parsed.userinfo.is_empty()
+        || parsed.query.is_some()
+        || parsed.fragment.is_some()
+        || parsed.path == "/" {
+        return .Err(url_requirement)
+    }
+    let trimmed = parsed.path.clone()
+    while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
+        trimmed = trimmed[0..trimmed.len() - 1u64].clone()
+    }
+    if trimmed.is_empty() { return .Err(url_requirement) }
+    if parsed.host == "github.com" && !trimmed.ends_with(".git") {
+        trimmed = "${trimmed}.git"
+    }
+    let authority = match parsed.port {
+        .Some(port) => "${parsed.host}:$port",
+        .None => parsed.host.clone(),
+    }
+    .Ok("https://${authority}${trimmed}")
+}
+
+/// Validates a URL, allocates an id, and schedules the clone on the next timer tick
+/// so the busy state can render before the JSPI HTTP call starts.
+priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+    let url = match parse_repo_url(repository_url) {
+        .Ok(value) => value,
+        .Err(message) => {
+            state.status = message
+            return
+        }
+    }
+    let id = ""
+    loop {
+        id = "r${state.next_id}"
+        state.next_id += 1u64
+        let candidate = id.clone()
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => {
+                state.status = "Could not check local storage."
+                return
+            }
+        }
+        if !exists { break }
+    }
+    state.work = .Download(id, url)
+    state.status = "Fetching objects…"
+    schedule_work(mut cmds)
+}
+
+/// Number of history levels requested from the default branch at clone time.
+const CLONE_DEPTH: u64 = 10u64
+
+/// Yield between download and indexing so each stage can paint.
+priv fn resume_work(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Http } {
+    let work = std.mem.replace(mut state.work, Work.Idle)
+    match work {
+        .Idle => (),
+        .Download(id, url) => {
+            match download_remote_pack(url, CLONE_DEPTH) {
+                .Ok(pack) => {
+                    state.work = .Index(id, url, pack)
+                    state.status = "Indexing objects…"
+                    schedule_work(mut cmds)
+                }
+                .Err(message) => state.status = message,
+            }
+        }
+        .Index(id, url, pack) => install_clone(mut state, id, url, pack, mut cmds),
+    }
+}
+
+priv fn install_clone(mut state: AppState, id: str, url: str, pack: DownloadedPack, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    let outcome = finish_clone(id, pack)
+    let result = match outcome {
+        .Ok(value) => value,
+        .Err(message) => {
+            let _ = remove_tree_best_effort(id)
+            state.status = message
+            return
+        }
+    }
+    let created = Manifest {
+        name: repo_name_from_url(url),
+        id: id.clone(),
+        last_path: "",
+        url: url.clone(),
+        branch: result.branch,
+        depth: CLONE_DEPTH,
+        sha: result.sha,
+        tip: result.tip,
+        files: result.files,
+        commits: result.commits,
+    }
+    state.repos.insert(0u64, move created) catch { NotFound { .. } => return }
+    state.url = ""
+    state.status = ""
+    show_repo(mut state, id, mut cmds)
+}

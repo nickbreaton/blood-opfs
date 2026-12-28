@@ -7,8 +7,13 @@ const CORS_PROXY_PREFIX: str = "https://cors.isomorphic-git.org/"
 const MAX_DOWNLOAD_BYTES: u64 = 100663296u64
 const SHA1_HEX_LENGTH: u64 = 40u64
 
+/// `web.Cmds.fetch` replies with decoded text after the download ends. Git packs are
+/// binary and need progress and a size limit, so Blood pulls raw chunks here.
 priv shareable extern service Http {
-    fn request(method: [u8], url: [u8], headers: [u8], body: [u8]) -> i64 = "view_http_request"
+    fn request(url: [u8], options: [u8], body: [u8]) -> i64 = "view_http_request"
+    fn next() -> i64 = "view_http_next"
+    fn cancel() = "view_http_cancel"
+    fn progress(message: [u8]) = "view_progress"
     fn length() -> i64 = "view_http_length"
     fn take(mut out: [u8]) = "view_http_take"
 }
@@ -19,10 +24,6 @@ pub struct DownloadedPack {
     pub tip: str,
     pub branch: str,
     pub shallow: Vec<str>,
-}
-
-pub fn DownloadedPack.empty() -> DownloadedPack {
-    DownloadedPack { pack: [], tip: "", branch: "", shallow: [] }
 }
 
 priv struct HttpReply {
@@ -44,25 +45,53 @@ priv struct PackStream {
 // Host HTTP bridge
 // ---------------------------------------------------------------------------
 
-priv fn http_call(method: str, url: str, headers: str, body: Vec<u8>) -> std.Result<HttpReply, str> needs { Http } {
-    let method_bytes = std.bytes.of_str(method)
-    let url_bytes = std.bytes.of_str(url)
-    let header_bytes = std.bytes.of_str(headers)
-    let status = Http.request(method_bytes.view_of(), url_bytes.view_of(), header_bytes.view_of(), body.view_of())
-    let reported_length = Http.length()
-    let length = if reported_length > 0i64 { reported_length.to_u64() } else { 0u64 }
+priv fn transfer_size(size: u64) -> str {
+    if size < 1024u64 { return "$size B" }
+    let unit = if size < 1048576u64 { 1024u64 } else { 1048576u64 }
+    let label = if unit == 1024u64 { "KiB" } else { "MiB" }
+    let tenths = (size * 10u64 + unit / 2u64) / unit
+    "${tenths / 10u64}.${tenths % 10u64} $label"
+}
+
+/// Report transfer progress while the UI waits for the pack.
+priv fn report_progress(loaded: u64, total: u64) needs { Http } {
+    let message = " · ${transfer_size(loaded)}"
+    if total >= loaded {
+        message = "$message / ${transfer_size(total)} (${loaded * 100u64 / total}%)"
+    }
+    Http.progress(std.bytes.of_str(message).view_of())
+}
+
+priv fn http_call(url: str, options: str, body: Vec<u8>) -> std.Result<HttpReply, str> needs { Http } {
+    let status = Http.request(std.bytes.of_str(url).view_of(), std.bytes.of_str(options).view_of(), body.view_of())
+    if status < 0i64 { return .Err("Could not reach the Git server.") }
+    if status != 200i64 {
+        Http.cancel()
+        return .Ok(HttpReply { status: status, body: [] })
+    }
+
+    let total = Http.length().to_u64()
     let bytes = std.bytes.Bytes.new()
-    if length > 0u64 {
-        bytes.resize(length, 0u8)
-        Http.take(mut bytes.slice_mut(0u64, length))
+    let loaded = 0u64
+    let next_report = 65536u64
+    loop {
+        let length = Http.next()
+        if length < 0i64 { return .Err("Download interrupted.") }
+        if length == 0i64 { break }
+        let end = loaded + length.to_u64()
+        if end > MAX_DOWNLOAD_BYTES {
+            Http.cancel()
+            return .Err("Download exceeds the 96 MiB preview limit.")
+        }
+        bytes.resize(end, 0u8)
+        Http.take(mut bytes.slice_mut(loaded, end))
+        loaded = end
+        if loaded >= next_report {
+            report_progress(loaded, total)
+            next_report = loaded + 524288u64
+        }
     }
-    let data = bytes.into_vec()
-    if status < 0i64 {
-        let message = std.text.from_utf8_lossy(data.view_of())
-        if message.is_empty() { return .Err("Download failed.") }
-        return .Err(message)
-    }
-    .Ok(HttpReply { status: status, body: data })
+    .Ok(HttpReply { status: status, body: bytes.into_vec() })
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +219,7 @@ pub fn download_remote_pack(url: str, depth: u64) -> std.Result<DownloadedPack, 
     let remote = "${CORS_PROXY_PREFIX}${url[8u64..url.len()]}"
 
     let empty: Vec<u8> = []
-    let discovery = match http_call("GET", "${remote}/info/refs?service=git-upload-pack", "", empty) {
+    let discovery = match http_call("${remote}/info/refs?service=git-upload-pack", "{\"credentials\":\"omit\"}", empty) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
@@ -202,15 +231,14 @@ pub fn download_remote_pack(url: str, depth: u64) -> std.Result<DownloadedPack, 
     }
 
     // upload-pack sends a compressed object pack, not a file manifest, so progress is
-    // measured by the transfer stream bytes in the worker host; there is no file count yet.
-    let upload_headers = "Content-Type: application/x-git-upload-pack-request\nAccept: application/x-git-upload-pack-result"
+    // measured in bytes as Blood reads each chunk.
+    let options = "{\"method\":\"POST\",\"credentials\":\"omit\",\"headers\":{\"Content-Type\":\"application/x-git-upload-pack-request\",\"Accept\":\"application/x-git-upload-pack-result\"}}"
     let upload_body = std.bytes.of_str(build_upload_pack_request(advertisement.tip, depth))
-    let upload = match http_call("POST", "${remote}/git-upload-pack", upload_headers, upload_body) {
+    let upload = match http_call("${remote}/git-upload-pack", options, upload_body) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
     if upload.status != 200i64 { return .Err("Download failed: ${upload.status}") }
-    if upload.body.len() > MAX_DOWNLOAD_BYTES { return .Err("Pack exceeds the 96 MiB preview limit") }
     let stream = match parse_pack_stream(upload.body.view_of()) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),

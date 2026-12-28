@@ -34,14 +34,6 @@ pub fn repo_metadata(id: str) -> GitSnapshot needs { std.sys.Fs } fails { git.Er
     metadata(git.open_bare("$id/git")?)?
 }
 
-pub fn list_files(id: str) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let repo = git.open_bare("$id/git")?
-    let store = git.object.Store.open(repo)?
-    let head = git.refs.resolve_head(repo)? ?? fail git.Error.InvalidOid
-    let commit = store.read_commit(head)?
-    list_tree_files(mut store, commit.tree)?
-}
-
 pub fn read_file(id: str, path: str) -> std.Result<Vec<u8>, str> needs { std.sys.Fs } {
     try {
         let repo = git.open_bare("$id/git")?
@@ -50,25 +42,6 @@ pub fn read_file(id: str, path: str) -> std.Result<Vec<u8>, str> needs { std.sys
         let commit = store.read_commit(head)?
         let entry = store.read_tree_path(commit.tree, path)?
         .Ok(store.read_blob(entry.oid)?)
-    } catch {
-        std.sys.IoError { .. } => .Err("Could not access the local repository."),
-        e => .Err(std.text.show(e)),
-    }
-}
-
-pub fn history(id: str) -> std.Result<GitSnapshot, str> needs { std.sys.Fs } {
-    try {
-        let base = "$id/git"
-        let repo = git.open_bare(base)?
-        let snapshot = metadata(repo)?
-        let tip = git.Oid.parse(snapshot.tip)?
-        let store = git.object.Store.open(repo)?
-        if !std.sys.Fs.exists("$base/shallow")? {
-            repair_shallow_file(base, mut store, tip)?
-            store = git.object.Store.open(repo)?
-        }
-        snapshot.commits = load_history(mut store, tip)?
-        .Ok(snapshot)
     } catch {
         std.sys.IoError { .. } => .Err("Could not access the local repository."),
         e => .Err(std.text.show(e)),
@@ -163,55 +136,4 @@ priv fn load_history(mut store: git.object.Store, tip: git.Oid) -> Vec<Revision>
         })
     }
     revisions
-}
-
-/// One-time compatibility repair for repositories created before the preview wrote
-/// `git/shallow`: find commits whose parents are absent and record them as shallow roots
-/// so the native revision walker stops there instead of failing on a missing object.
-priv fn repair_shallow_file(
-    base: str,
-    mut store: git.object.Store,
-    tip: git.Oid,
-) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let queue: Vec<git.Oid> = [tip]
-    let seen: Map<git.Oid, bool> = Map.new()
-    let boundary: Map<git.Oid, bool> = Map.new()
-    let next = 0u64
-    while next < queue.len() && seen.len() < 100000u64 {
-        let id = queue[next]
-        next += 1u64
-        if seen.contains(id) { continue }
-        seen.insert(id, true)
-        let commit = store.read_commit(id)?
-        for parent in commit.parents {
-            if store.exists(parent) {
-                if !seen.contains(parent) { queue.push(parent) }
-            } else {
-                boundary.insert(id, true)
-            }
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    for id in boundary.keys() {
-        out.push_str(id.to_hex())
-        out.push_byte('\n')
-    }
-    std.sys.Fs.write("$base/shallow", std.bytes.Bytes.into_vec(out))?
-}
-
-// ---------------------------------------------------------------------------
-// Repository mutations that only write files (native git is read-only)
-// ---------------------------------------------------------------------------
-
-priv fn copy_legacy_pack_file(base: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    if name.contains("/") || !name.starts_with("pack-") { fail .InvalidOid }
-    if name.ends_with(".pack") {
-        let _ = git.pack.validate_pack_header(.Sha1, bytes, bytes.len)?
-    } else if name.ends_with(".idx") {
-        let _ = git.pack.parse_idx(.Sha1, bytes)?
-    } else {
-        fail .InvalidOid
-    }
-    std.sys.Fs.make_dir_all("$base/objects/pack")?
-    std.sys.Fs.write("$base/objects/pack/$name", bytes.to_vec())?
 }

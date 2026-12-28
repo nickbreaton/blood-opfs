@@ -2,3 +2,4 @@ node_modules/
 preview/public/app.wasm
 preview/public/blood-dom.js
 preview/serve
+preview/public/opfs.blood.js

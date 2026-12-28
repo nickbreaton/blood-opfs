@@ -22,33 +22,6 @@ pub enum Msg {
     CheckoutCommit(u64)
 }
 
-@derive(Copy, Eq, Show)
-pub enum PreviewKind {
-    None
-    Text
-    Image
-}
-
-pub struct HighlightToken {
-    pub text: str,
-    pub class: str,
-}
-
-pub struct Preview {
-    pub kind: PreviewKind,
-    pub text: str,
-    pub image_url: str,
-    pub tokens: Vec<HighlightToken>,
-}
-
-pub fn Preview.none() -> Preview {
-    Preview { kind: .None, text: "", image_url: "", tokens: [] }
-}
-
-pub fn Preview.text(text: str) -> Preview {
-    Preview { kind: .Text, text: text.clone(), image_url: "", tokens: [] }
-}
-
 /// The viewport media query result; unknown until the host reports it.
 @derive(Copy, Eq, Show)
 pub enum MobileMode {
@@ -57,14 +30,18 @@ pub enum MobileMode {
     Desktop
 }
 
-/// Which deferred worker action the timeout notification should run.
-@derive(Copy, Eq, Show)
-pub enum PendingKind {
-    None
-    CloneStart
-    CloneDownload
-    CloneIndex
-    WarmHistory
+/// Each timer resumes exactly one operation, carrying only its inputs.
+pub enum Work {
+    Idle
+    Download(str, str)
+    Index(str, str, DownloadedPack)
+}
+
+priv fn cloning(state: AppState) -> bool {
+    match state.work {
+        .Idle => false,
+        _ => true,
+    }
 }
 
 /// A DOM event can request one local operation. The worker consumes it before
@@ -84,665 +61,36 @@ pub struct AppState {
     pub action: RepoAction = .None,
     /// Invalidate the memoized tree and preview together when their inputs change.
     pub content_revision: u64 = 1u64,
-    pub repos: Vec<Manifest>,
-    pub selection: Selection,
-    pub current_id: str,
-    pub url: str,
-    pub checkout_hash: str,
-    pub status: str,
-    pub notice: str,
-    /// Disable navigation during cloning.
-    pub busy: bool,
-    /// History-dialog busy state during checkout.
-    pub working: bool,
-    pub history_open: bool,
+    pub repos: Vec<Manifest> = [],
+    pub current_id: str = "",
+    pub url: str = "",
+    pub checkout_hash: str = "",
+    pub status: str = "",
+    pub notice: str = "",
+    pub history_open: bool = false,
     /// True on mobile when the tree is showing instead of the preview pane.
-    pub browse: bool,
-    pub mobile: MobileMode,
+    pub browse: bool = true,
+    pub mobile: MobileMode = .Unknown,
     /// Path shown in the preview pane, or empty when nothing is loaded.
-    pub active_path: str,
+    pub active_path: str = "",
     /// Path highlighted in the file tree; on mobile it can be marked without loading it.
-    pub marked_path: str,
-    pub preview: Preview,
-    pub preview_size: u64,
-    pub next_id: u64,
-    pub pending_kind: PendingKind,
-    pub pending_id: str,
-    pub pending_name: str,
-    pub pending_url: str,
+    pub marked_path: str = "",
+    pub preview: Preview = Preview.none(),
+    pub preview_size: u64 = 0u64,
+    pub next_id: u64 = 1u64,
+    pub work: Work = .Idle,
     pub confirming_removal: bool = false,
-    pub download: DownloadedPack,
 }
 
-pub fn AppState.blank() -> AppState {
-    AppState {
-        repos: [],
-        selection: Selection.empty(),
-        current_id: "",
-        url: "",
-        checkout_hash: "",
-        status: "",
-        notice: "",
-        busy: false,
-        working: false,
-        history_open: false,
-        browse: true,
-        mobile: .Unknown,
-        active_path: "",
-        marked_path: "",
-        preview: Preview.none(),
-        preview_size: 0u64,
-        next_id: 1u64,
-        pending_kind: .None,
-        pending_id: "",
-        pending_name: "",
-        pending_url: "",
-        download: DownloadedPack.empty(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// State helpers
-// ---------------------------------------------------------------------------
-
-priv fn current_index(state: AppState) -> Option<u64> {
-    find_repo_index(state, state.current_id)
-}
-
-priv fn find_repo_index(state: AppState, id: str) -> Option<u64> {
-    for i in 0..state.repos.len() {
-        if state.repos[i].id == id { return .Some(i) }
-    }
-    .None
-}
-
-priv fn repo_id_exists(state: AppState, id: str) -> bool {
-    for i in 0..state.repos.len() {
-        if state.repos[i].id == id { return true }
-    }
-    false
-}
-
-priv fn prefix_text(text: str, length: u64) -> str {
-    if text.len() <= length { text.clone() } else { text[0..length].clone() }
-}
-
-priv fn ascii_lower(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn file_basename(path: str) -> str {
-    let start: u64 = 0u64
-    for i in 0..path.len() {
-        if path.byte(i) == '/' { start = i + 1u64 }
-    }
-    if start >= path.len() { "" } else { path[start..path.len()].clone() }
-}
-
-priv fn file_extension(path: str) -> str {
-    let name = file_basename(path)
-    let dot: u64 = 0u64
-    for i in 0..name.len() {
-        if name.byte(i) == '.' { dot = i }
-    }
-    if dot == 0u64 || dot + 1u64 >= name.len() { "" } else { ascii_lower(name[dot + 1u64..name.len()].clone()) }
-}
-
-priv fn image_mime(path: str) -> Option<str> {
-    let ext = file_extension(path)
-    if ext == "png" { return .Some("image/png") }
-    if ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif" { return .Some("image/jpeg") }
-    if ext == "gif" { return .Some("image/gif") }
-    if ext == "webp" { return .Some("image/webp") }
-    if ext == "avif" { return .Some("image/avif") }
-    if ext == "bmp" { return .Some("image/bmp") }
-    if ext == "ico" { return .Some("image/x-icon") }
-    if ext == "svg" { return .Some("image/svg+xml") }
-    .None
-}
-
-/// Maps a file extension to a `syntax` language name. Empty means plain text.
-priv fn language_hint(path: str) -> str {
-    let ext = file_extension(path)
-    if ext == "blood" { return "blood" }
-    if ext == "rs" { return "rust" }
-    if ext == "swift" { return "swift" }
-    if ext == "kt" || ext == "kts" { return "kotlin" }
-    if ext == "ts" { return "ts" }
-    if ext == "tsx" { return "tsx" }
-    if ext == "js" { return "js" }
-    if ext == "jsx" { return "jsx" }
-    if ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" { return "typescript" }
-    if ext == "py" || ext == "py3" { return "python" }
-    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return "shell" }
-    if ext == "json" || ext == "jsonc" || ext == "json5" { return "json" }
-    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "m" || ext == "mm" || ext == "objc" { return "c" }
-    if ext == "sql" || ext == "psql" || ext == "mysql" || ext == "sqlite" { return "sql" }
-    if ext == "yml" || ext == "yaml" || ext == "toml" { return ext }
-    if ext == "diff" || ext == "patch" { return "diff" }
-    ""
-}
-
-priv fn highlight_class(tone: syntax.Tone) -> str {
-    match tone {
-        .Plain | .Space => "",
-        .Keyword => "tok-keyword",
-        .StringLit => "tok-string",
-        .Comment => "tok-comment",
-        .Number => "tok-number",
-        .Type => "tok-type",
-        .Function => "tok-function",
-        .Property => "tok-property",
-        .Parameter => "tok-parameter",
-        .Variable => "tok-variable",
-        .Constant => "tok-constant",
-        .Operator => "tok-operator",
-        .Punctuation => "tok-punctuation",
-        .Addition => "tok-addition",
-        .Deletion => "tok-deletion",
-        .Info => "tok-info",
-    }
-}
-
-/// Tokenizes text with the lightweight Blood `syntax` lexer, preserving every byte.
-/// Files above 512 KiB and unknown extensions fall back to a single plain text node.
-priv fn highlight_text(path: str, text: str) -> Vec<HighlightToken> {
-    let hint = language_hint(path)
-    if hint.is_empty() || text.len() > 512u64 * 1024u64 { return [] }
-    let lexer = syntax.start(hint)
-    let tokens: Vec<HighlightToken> = []
-    let lines = text.split("\n")
-    for i in 0..lines.len() {
-        let line = lines[i].clone()
-        let spans: Vec<syntax.Span> = []
-        syntax.lex_line(mut lexer, line, mut spans)
-        for span in spans {
-            if span.end > span.start && span.end <= line.len() {
-                tokens.push(HighlightToken {
-                    text: line[span.start..span.end].clone(),
-                    class: highlight_class(span.tone).clone(),
-                })
-            }
-        }
-        if i + 1u64 < lines.len() {
-            tokens.push(HighlightToken { text: "\n", class: "" })
-        }
-    }
-    tokens
-}
-
-priv fn contains_file(files: Vec<str>, path: str) -> bool {
-    for i in 0..files.len() {
-        if files[i] == path { return true }
-    }
-    false
-}
-
-priv fn is_readme_name(path: str) -> bool {
-    let lower = ascii_lower(path)
-    lower == "readme" || lower == "readme.md"
-}
-
-priv fn default_preview_path(files: Vec<str>) -> str {
-    for i in 0..files.len() {
-        if is_readme_name(files[i].clone()) { return files[i].clone() }
-    }
-    if files.len() > 0u64 { files[0].clone() } else { "" }
-}
-
-priv fn saved_path_for(state: AppState, id: str) -> str {
-    state.selection.paths.get_cloned_str(id) ?? ""
-}
-
-/// Writes one repository's config (URL, depth, last file, current flag).
-priv fn remember_repo(state: AppState, id: str, last_path: str, current: bool) needs { std.sys.Fs } {
-    match find_repo_index(state, id) {
-        .Some(repo_idx) => { let _ = save_repo_config(state.repos[repo_idx], last_path, current) },
-        .None => (),
-    }
-}
-
-/// Marks `id` as the current repository, clearing the previous repo's flag in its config.
-priv fn set_current_repo(mut state: AppState, id: str) needs { std.sys.Fs } {
-    let previous = selected_repo_id(state)
-    if previous == id { return }
-    if !previous.is_empty() {
-        let previous_path = saved_path_for(state, previous)
-        remember_repo(state, previous, previous_path, false)
-    }
-    state.selection.current = .Some(id.clone())
-    let current_path = saved_path_for(state, id)
-    remember_repo(state, id, current_path, true)
-}
-
-priv fn selected_repo_id(state: AppState) -> str {
-    match state.selection.current {
-        .Some(id) => id.clone(),
-        .None => "",
-    }
-}
-
-priv fn has_nul_byte(bytes: [u8]) -> bool {
-    for i in 0..bytes.len() {
-        if bytes[i] == 0u8 { return true }
-    }
-    false
-}
-
-/// Accept abbreviated hashes down to four digits or a full 40-digit SHA-1.
-priv fn is_commit_hash_prefix(hash: str) -> bool {
-    if hash.len() < 4u64 || hash.len() > 40u64 { return false }
-    for i in 0..hash.len() {
-        let b = hash.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-        if !ok { return false }
-    }
-    true
-}
-
-priv fn history_summary(sha: str, count: u64) -> str {
-    "Current ${prefix_text(sha, 8u64)} · $count recent commits."
-}
-
-priv struct RepoUrl {
-    pub valid: bool,
-    pub url: str,
-    pub name: str,
-    pub error: str,
-}
-
-priv fn invalid_repo_url(message: str) -> RepoUrl {
-    RepoUrl { valid: false, url: "", name: "", error: message.clone() }
-}
-
-/// Validates and normalizes a public HTTPS clone URL. GitHub shorthand URLs get `.git`.
-priv fn parse_repo_url(input: str) -> RepoUrl {
-    let url_requirement = "Enter a public HTTPS Git URL without credentials or query parameters."
-    let parsed = std.url.parse(input.trim()) catch {
-        std.Malformed { .. } => return invalid_repo_url("Invalid URL"),
-    }
-    if parsed.scheme != "https"
-        || !parsed.userinfo.is_empty()
-        || parsed.query.is_some()
-        || parsed.fragment.is_some()
-        || parsed.path == "/" {
-        return invalid_repo_url(url_requirement)
-    }
-    let trimmed = parsed.path.clone()
-    while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
-        trimmed = trimmed[0..trimmed.len() - 1u64].clone()
-    }
-    if trimmed.is_empty() { return invalid_repo_url(url_requirement) }
-    if parsed.host == "github.com" && !trimmed.ends_with(".git") {
-        trimmed = "${trimmed}.git"
-    }
-    let authority = match parsed.port {
-        .Some(port) => "${parsed.host}:$port",
-        .None => parsed.host.clone(),
-    }
-    let url = "https://${authority}${trimmed}"
-    RepoUrl {
-        valid: true,
-        url: url,
-        name: repo_name_from_url(url),
-        error: "",
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Actions that touch the repository
-// ---------------------------------------------------------------------------
-
-/// Validates a URL, allocates an id, and schedules the clone on the next timer tick
-/// so the busy state can render before the JSPI HTTP call starts.
-priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
-    if state.busy { return }
-    let parsed = parse_repo_url(repository_url)
-    if !parsed.valid {
-        state.status = parsed.error.clone()
-        return
-    }
-    let id = ""
-    loop {
-        id = "r${state.next_id}"
-        state.next_id += 1u64
-        let candidate = id.clone()
-        let exists = std.sys.Fs.exists(candidate) catch {
-            std.sys.IoError { .. } => {
-                state.status = "Could not check local storage."
-                return
-            }
-        }
-        if !repo_id_exists(state, id) && !exists { break }
-    }
-    state.pending_kind = .CloneStart
-    state.pending_id = id
-    state.pending_name = parsed.name.clone()
-    state.pending_url = parsed.url.clone()
-    state.busy = true
-    state.status = "Cloning…"
-    schedule_work(mut cmds)
-}
-
-// Cap the amount of data sent to the browser for a single file.
-const TEXT_LIMIT_MIB: u64 = 2u64
-const IMAGE_LIMIT_MIB: u64 = 16u64
-const BYTES_PER_MIB: u64 = 1024u64 * 1024u64
-
-/// Loads one file through Git, updates the saved selection, and prepares its preview.
-priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
-    let repo_idx = match current_index(state) {
-        .Some(i) => i,
-        .None => return,
-    }
-    let id = state.repos[repo_idx].id.clone()
-    let bytes = match read_file(id, path) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.status = message
-            return
-        }
-    }
-    let size = bytes.len()
-    if selected_repo_id(state) != id { set_current_repo(mut state, id) }
-    if saved_path_for(state, id) != path {
-        state.selection.paths.insert(id.clone(), path.clone())
-        remember_repo(state, id, path, true)
-    }
-    state.browse = false
-    state.status = ""
-    state.active_path = path.clone()
-    state.marked_path = path.clone()
-    state.preview_size = size
-    clear_preview_image(mut cmds)
-    scroll_preview_to_top(mut cmds)
-    show_path_end(mut cmds)
-    reveal_selected_file(mut cmds)
-    let mime = image_mime(path)
-    if mime is .Some(kind) {
-        if size > IMAGE_LIMIT_MIB * BYTES_PER_MIB {
-            state.preview = Preview.text("Preview limited to $IMAGE_LIMIT_MIB MiB.")
-            return
-        }
-        let url = image_url(bytes.view_of(), kind)
-        if url.is_empty() {
-            state.preview = Preview.text("Could not display image.")
-            return
-        }
-        state.preview = Preview { kind: .Image, text: "", image_url: url.clone(), tokens: [] }
-        cmds.port("preview", url)
-        return
-    }
-    if size > TEXT_LIMIT_MIB * BYTES_PER_MIB {
-        state.preview = Preview.text("Preview limited to $TEXT_LIMIT_MIB MiB.")
-        return
-    }
-    if has_nul_byte(bytes.view_of()) {
-        state.preview = Preview.text("Binary file")
-        return
-    }
-    let plain = std.text.from_utf8_lossy(bytes.view_of())
-    state.preview = Preview {
-        kind: .Text,
-        text: plain,
-        image_url: "",
-        tokens: highlight_text(path, plain),
-    }
-}
-
-/// Switches the workspace to one repository and restores its saved/default file.
-priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
-    let found_idx = match find_repo_index(state, id) {
-        .Some(i) => i,
-        .None => return,
-    }
-    state.current_id = id.clone()
-    state.browse = true
-    state.status = ""
-    state.active_path = ""
-    state.marked_path = ""
-    state.preview = Preview.none()
-    state.preview_size = 0u64
-    clear_preview_image(mut cmds)
-    scroll_tree_to_top(mut cmds)
-    let saved = saved_path_for(state, id)
-    let files = state.repos[found_idx].files.clone()
-    let has_saved = !saved.is_empty() && contains_file(files, saved)
-    if selected_repo_id(state) != id { set_current_repo(mut state, id) }
-    if state.mobile == .Mobile {
-        if has_saved {
-            state.marked_path = saved.clone()
-            reveal_selected_file(mut cmds)
-        }
-        return
-    }
-    if state.mobile == .Desktop {
-        let path = if has_saved { saved.clone() } else { default_preview_path(files) }
-        if !path.is_empty() {
-            show_file(mut state, path, mut cmds)
-        }
-        return
-    }
-    // The media query reply has not arrived yet; hover/touch mode decides after it does.
-}
-
-priv fn apply_snapshot(mut repo: Manifest, snapshot: GitSnapshot) {
-    repo.sha = snapshot.sha.clone()
-    repo.tip = snapshot.tip.clone()
-    repo.files = snapshot.files.clone()
-    if !snapshot.commits.is_empty() { repo.commits = snapshot.commits.clone() }
-    if !snapshot.branch.is_empty() { repo.branch = snapshot.branch.clone() }
-}
-
-priv fn apply_history(mut repo: Manifest, snapshot: GitSnapshot) {
-    repo.sha = snapshot.sha.clone()
-    repo.tip = snapshot.tip.clone()
-    if !snapshot.branch.is_empty() { repo.branch = snapshot.branch.clone() }
-    repo.commits = snapshot.commits.clone()
-}
-
-/// Fills the commit cache in the background after refresh so opening Commits is instant.
-priv fn warm_history(mut state: AppState) needs { std.sys.Fs } {
-    let repo_idx = match current_index(state) {
-        .Some(value) => value,
-        .None => return,
-    }
-    if !state.repos[repo_idx].commits.is_empty() { return }
-    let id = state.repos[repo_idx].id.clone()
-    let snapshot = match history(id) {
-        .Ok(value) => value,
-        .Err(message) => return,
-    }
-    apply_history(mut state.repos[repo_idx], snapshot)
-    let current = selected_repo_id(state) == id
-    let _ = save_repo_config(state.repos[repo_idx], saved_path_for(state, id), current)
-}
-
-/// Use the cached history when available.
-priv fn open_history(mut state: AppState) needs { std.sys.Fs } {
-    let repo_idx = match current_index(state) {
-        .Some(i) => i,
-        .None => return,
-    }
-    let id = state.repos[repo_idx].id.clone()
-    if state.repos[repo_idx].commits.is_empty() {
-        let snapshot = match history(id) {
-            .Ok(value) => value,
-            .Err(message) => {
-                state.status = message
-                return
-            }
-        }
-        apply_history(mut state.repos[repo_idx], snapshot)
-        let current = selected_repo_id(state) == id
-        let _ = save_repo_config(state.repos[repo_idx], saved_path_for(state, id), current)
-    }
-    state.notice = history_summary(state.repos[repo_idx].sha.clone(), state.repos[repo_idx].commits.len())
-    state.history_open = true
-    state.checkout_hash = ""
-    state.working = false
-}
-
-priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    if state.working { return }
-    state.working = true
-    state.notice = "Checking out…"
-    let repo_idx = match current_index(state) {
-        .Some(i) => i,
-        .None => {
-            state.working = false
-            return
-        }
-    }
-    let id = state.repos[repo_idx].id.clone()
-    let result = match checkout(id, hash) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.working = false
-            state.notice = message
-            return
-        }
-    }
-    apply_snapshot(mut state.repos[repo_idx], result)
-    let current = selected_repo_id(state) == id
-    let _ = save_repo_config(state.repos[repo_idx], saved_path_for(state, id), current)
-    state.working = false
-    state.history_open = false
-    state.notice = ""
-    show_repo(mut state, id, mut cmds)
-}
-
-/// Removes the pending repository directory and falls back to the next saved repo.
-priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    state.content_revision += 1u64
-    let id = state.current_id.clone()
-    if id.is_empty() { return }
-    let _ = remove_tree_best_effort(id)
-    let _ = state.selection.paths.remove(id)
-    if selected_repo_id(state) == id { state.selection.current = .None }
-    match find_repo_index(state, id) {
-        .Some(i) => { let _ = state.repos.remove(i) catch { NotFound { .. } => Manifest.empty() } },
-        .None => (),
-    }
-    state.current_id = ""
-    state.active_path = ""
-    state.marked_path = ""
-    state.preview = Preview.none()
-    state.preview_size = 0u64
-    clear_preview_image(mut cmds)
-    state.status = ""
-    if state.repos.len() > 0u64 {
-        let next_id = state.repos[0].id.clone()
-        show_repo(mut state, next_id, mut cmds)
-    } else {
-        state.selection.current = .None
-    }
-}
-
-priv fn insert_repo_first(mut repos: Vec<Manifest>, move created: Manifest) -> bool {
-    try {
-        repos.insert(0u64, move created)?
-        true
-    } catch {
-        NotFound { .. } => false,
-    }
-}
-
-/// Number of history levels requested from the default branch at clone time.
-const CLONE_DEPTH: u64 = 10u64
-
-/// Downloads the pending clone, then hands off to `clone_index` on the next tick.
-///
-/// Git Smart HTTP returns one compressed pack of Git objects; it has no per-file progress
-/// stream or live object count. The thin fetch host wrapper reports transfer bytes while
-/// this JSPI call is suspended, and the UI shows those bytes until "Indexing objects…".
-priv fn clone_download(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Http } {
-    let url = state.pending_url.clone()
-    match download_remote_pack(url, CLONE_DEPTH) {
-        .Ok(downloaded) => {
-            state.download = downloaded
-            state.status = "Indexing objects…"
-            state.pending_kind = .CloneIndex
-            schedule_work(mut cmds)
-        }
-        .Err(message) => {
-            state.pending_kind = .None
-            state.busy = false
-            state.status = message
-        }
-    }
-}
-
-/// Indexes the downloaded pack and finishes the clone. This phase is local Blood work;
-/// because upload-pack does not describe individual files while streaming, the stage
-/// indicator is intentionally just "Indexing objects…" rather than a file count.
-priv fn clone_index(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
-    let id = state.pending_id.clone()
-    let name = state.pending_name.clone()
-    let url = state.pending_url.clone()
-    state.pending_kind = .None
-    let outcome = finish_clone(id, state.download)
-    state.download = DownloadedPack.empty()
-    let result = match outcome {
-        .Ok(value) => value,
-        .Err(message) => {
-            let _ = remove_tree_best_effort(id)
-            state.busy = false
-            state.status = message
-            return
-        }
-    }
-    let created = Manifest {
-        name: name,
-        id: id.clone(),
-        url: url,
-        branch: result.branch,
-        depth: CLONE_DEPTH,
-        sha: result.sha,
-        tip: result.tip,
-        files: result.files,
-        commits: result.commits,
-    }
-    let _ = insert_repo_first(mut state.repos, move created)
-    state.url = ""
-    state.busy = false
-    state.status = ""
-    show_repo(mut state, id, mut cmds)
-}
-
-// ---------------------------------------------------------------------------
-// Pure update: DOM events -> state + host commands
-// ---------------------------------------------------------------------------
-
-/// Initializes state from OPFS manifests and asks the host for the mobile media query.
+/// Restores the saved repositories and asks the host for the mobile media query.
 pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
     let workspace = load_workspace()
     state.repos = workspace.repos
-    state.selection = workspace.selection
-    let saved = selected_repo_id(state)
-    let chosen = ""
-    if !saved.is_empty() {
-        for i in 0..state.repos.len() {
-            if state.repos[i].id == saved { chosen = saved.clone() }
-        }
-    }
-    if chosen.is_empty() && state.repos.len() > 0u64 { chosen = state.repos[0].id.clone() }
-    if !chosen.is_empty() {
-        show_repo(mut state, chosen, mut cmds)
-        let current_idx = current_index(state) ?? 0u64
-        if current_idx < state.repos.len() && state.repos[current_idx].commits.is_empty() {
-            state.pending_kind = .WarmHistory
-            schedule_work(mut cmds)
-        }
-    } else {
-        state.selection.current = .None
+    state.current_id = workspace.current_id
+    if !state.repos.is_empty() {
+        let index = current_index(state) ?? 0u64
+        let id = state.repos[index].id.clone()
+        show_repo(mut state, id, mut cmds)
     }
     cmds.match_media(LAYOUT_QUERY_ID, "(max-width:680px),(max-height:480px)")
 }
@@ -755,19 +103,14 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             state.url = event.value.clone()
             true
         }
-        .Clone => {
-            if state.busy { return false }
-            state.action = .Clone(state.url.clone())
-            false
-        }
-        .CloneBlood => {
-            if state.busy { return false }
-            state.url = "https://github.com/anomalyco/blood.git"
+        .Clone | .CloneBlood => {
+            if cloning(state) { return false }
+            if message == .CloneBlood { state.url = "https://github.com/anomalyco/blood.git" }
             state.action = .Clone(state.url.clone())
             false
         }
         .SelectRepo => {
-            if state.busy { return false }
+            if cloning(state) { return false }
             state.action = .Select(event.value.clone())
             false
         }
@@ -777,7 +120,7 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .Remove => {
-            if state.busy || state.current_id.is_empty() { return false }
+            if cloning(state) || state.current_id.is_empty() { return false }
             state.confirming_removal = true
             true
         }
@@ -799,23 +142,19 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .OpenFile(index) => {
-            if state.busy { return false }
-            let repo_idx = match current_index(state) {
-                .Some(i) => i,
-                .None => return false,
-            }
+            if cloning(state) { return false }
+            let repo_idx = current_index(state) ?? return false
             if index >= state.repos[repo_idx].files.len() { return false }
             let path = state.repos[repo_idx].files[index].clone()
             state.action = .Read(path)
             false
         }
         .History => {
-            if state.busy || state.working { return false }
+            if cloning(state) { return false }
             state.action = .History
             false
         }
         .CloseHistory => {
-            if state.working { return false }
             state.history_open = false
             true
         }
@@ -824,8 +163,8 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .CheckoutSubmit => {
-            if state.busy || state.working { return false }
-            let hash = ascii_lower(state.checkout_hash.trim().clone())
+            if cloning(state) { return false }
+            let hash = std.text.ascii_lower_str(state.checkout_hash.trim().clone())
             if !is_commit_hash_prefix(hash) {
                 state.notice = "Enter 4–40 hexadecimal characters."
                 return true
@@ -834,11 +173,8 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             false
         }
         .CheckoutCommit(index) => {
-            if state.busy || state.working { return false }
-            let repo_idx = match current_index(state) {
-                .Some(i) => i,
-                .None => return false,
-            }
+            if cloning(state) { return false }
+            let repo_idx = current_index(state) ?? return false
             if index >= state.repos[repo_idx].commits.len() { return false }
             let oid = state.repos[repo_idx].commits[index].oid.clone()
             state.action = .Checkout(oid)
@@ -873,28 +209,8 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
             false
         }
         .Timeout(id) if id == WORK_TIMER_ID => {
-            match state.pending_kind {
-                .CloneStart => {
-                    state.status = "Fetching objects…"
-                    state.pending_kind = .CloneDownload
-                    schedule_work(mut cmds)
-                    true
-                }
-                .CloneDownload => {
-                    clone_download(mut state, mut cmds)
-                    true
-                }
-                .CloneIndex => {
-                    clone_index(mut state, mut cmds)
-                    true
-                }
-                .WarmHistory => {
-                    state.pending_kind = .None
-                    warm_history(mut state)
-                    true
-                }
-                _ => false,
-            }
+            resume_work(mut state, mut cmds)
+            true
         }
         .Media(id, matches) if id == LAYOUT_QUERY_ID => {
             state.content_revision += 1u64
@@ -907,472 +223,4 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
         }
         _ => false,
     }
-}
-
-// ---------------------------------------------------------------------------
-// View
-// ---------------------------------------------------------------------------
-
-priv struct TreeItem {
-    pub name: str,
-    pub path: str,
-    pub is_dir: bool,
-    pub file_index: u64,
-}
-
-priv fn tree_insert(mut map: Map<str, Vec<TreeItem>>, parent: str, move entry: TreeItem) {
-    let list = map.get_cloned_str(parent) ?? []
-    let found = false
-    for i in 0..list.len() {
-        if list[i].path == entry.path { found = true }
-    }
-    if !found { list.push(move entry) }
-    map.insert(parent.clone(), list)
-}
-
-priv fn group_files_by_directory(files: Vec<str>) -> Map<str, Vec<TreeItem>> {
-    let map: Map<str, Vec<TreeItem>> = Map.new()
-    for file_idx in 0..files.len() {
-        let path = files[file_idx].clone()
-        let parts = path.split("/")
-        let parent = ""
-        for part_idx in 0..parts.len() {
-            let part = parts[part_idx].clone()
-            let full = if parent.is_empty() { part.clone() } else { "$parent/$part" }
-            let is_dir = part_idx + 1u64 < parts.len()
-            let entry = TreeItem { name: part, path: full.clone(), is_dir: is_dir, file_index: file_idx }
-            tree_insert(mut map, parent, move entry)
-            if is_dir { parent = full } else { break }
-        }
-    }
-    map
-}
-
-priv fn draw_file_tree(mut view: web.View<Msg>, map: view Map<str, Vec<TreeItem>>, parent: str, active: str) {
-    let list = map.get_cloned_str(parent) ?? []
-    list.sort_by { a, b =>
-        if a.is_dir != b.is_dir {
-            if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
-        } else {
-            std.text.cmp(a.name, b.name)
-        }
-    }
-    for i in 0..list.len() {
-        let item = list[i].clone()
-        if item.is_dir {
-            let _ = view.open("details")
-            view.key("d:${item.path}")
-            let _ = view.open("summary")
-            view.text(item.name.clone())
-            view.close()
-            let _ = view.open("div")
-            draw_file_tree(mut view, map, item.path, active)
-            view.close()
-            view.close()
-        } else {
-            let _ = view.open("button")
-            view.key("f:${item.path}")
-            if item.path == active { view.attr("aria-current", "page") }
-            view.on_click(Msg.OpenFile(item.file_index))
-            view.text(item.name.clone())
-            view.close()
-        }
-    }
-}
-
-priv fn format_byte_count(size: u64) -> str {
-    "$size bytes"
-}
-
-priv fn draw_header(state: AppState, mut view: web.View<Msg>) {
-    let _ = view.open("header")
-    let _ = view.open("form")
-    view.on_submit(Msg.Clone)
-    let _ = view.open("input")
-    view.attr("type", "url")
-    view.bool_attr("required", true)
-    view.aria_label("Repository URL")
-    view.placeholder("https://github.com/org/repo")
-    view.attr("inputmode", "url")
-    view.attr("autocapitalize", "none")
-    view.attr("autocorrect", "off")
-    view.attr("autocomplete", "off")
-    view.attr("spellcheck", "false")
-    view.prop_str("value", state.url.clone())
-    view.bool_attr("disabled", state.busy)
-    view.on_input(Msg.UrlInput)
-    view.close()
-    let _ = view.open("button")
-    view.bool_attr("disabled", state.busy || state.url.trim().is_empty())
-    view.text("Clone")
-    view.close()
-    view.close()
-    view.close()
-}
-
-priv fn draw_status(state: AppState, mut view: web.View<Msg>) {
-    let _ = view.open("p")
-    view.id("status")
-    view.role("status")
-    view.bool_attr("hidden", state.status.is_empty())
-    let _ = view.open("span")
-    view.id("status-text")
-    view.text(state.status.clone())
-    view.close()
-    let _ = view.open("span")
-    view.id("status-progress")
-    view.close()
-    view.close()
-}
-
-priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
-    let _ = view.open("nav")
-    let _ = view.open("button")
-    view.id("files")
-    view.aria_label("Files")
-    view.bool_attr("hidden", state.browse)
-    view.on_click(Msg.Files)
-    view.text("‹ Files")
-    view.close()
-    let _ = view.open("select")
-    view.aria_label("Saved repositories")
-    view.bool_attr("disabled", state.busy)
-    view.prop_str("value", state.current_id.clone())
-    view.on_change(Msg.SelectRepo)
-    for i in 0..state.repos.len() {
-        let _ = view.open("option")
-        view.attr("value", state.repos[i].id.clone())
-        view.text(state.repos[i].name.clone())
-        view.close()
-    }
-    view.close()
-    let _ = view.open("button")
-    view.id("revision")
-    view.aria_label("Commits")
-    view.attr("aria-haspopup", "dialog")
-    view.bool_attr("disabled", state.busy || !has_repo)
-    if has_repo {
-        view.title_attr(repo.sha.clone())
-        view.text("${prefix_text(repo.sha, 7u64)} ▾")
-    } else {
-        view.text("")
-    }
-    view.on_click(Msg.History)
-    view.close()
-    let _ = view.open("span")
-    view.id("meta")
-    view.text(if has_repo { "${repo.files.len()} files" } else { "" })
-    view.close()
-    let _ = view.open("button")
-    view.id("remove")
-    view.bool_attr("disabled", state.busy || !has_repo)
-    view.on_click(Msg.Remove)
-    view.text("Remove")
-    view.close()
-    view.close()
-}
-
-priv fn draw_file_sidebar(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
-    let _ = view.open("aside")
-    view.id("filesTree")
-    view.aria_label("Files")
-    if has_repo && state.mobile != .Unknown {
-        if repo.files.len() == 0u64 {
-            if state.mobile == .Mobile { view.text("No tracked files") }
-        } else {
-            let directories = group_files_by_directory(repo.files)
-            draw_file_tree(mut view, directories, "", state.marked_path)
-        }
-    }
-    view.close()
-}
-
-priv fn draw_preview_pane(state: AppState, path_label: str, size_label: str, mut view: web.View<Msg>) {
-    let _ = view.open("article")
-    let _ = view.open("div")
-    view.class("path")
-    let _ = view.open("span")
-    view.id("path")
-    view.text(path_label)
-    view.close()
-    let _ = view.open("span")
-    view.id("size")
-    view.text(size_label)
-    view.close()
-    view.close()
-    let _ = view.open("pre")
-    view.id("fileText")
-    view.attr("tabindex", "0")
-    view.bool_attr("hidden", state.preview.kind == .Image)
-    if state.preview.kind == .Text {
-        if state.preview.tokens.len() > 0u64 {
-            for i in 0..state.preview.tokens.len() {
-                let token = state.preview.tokens[i]
-                if token.class.is_empty() {
-                    view.text(token.text.clone())
-                } else {
-                    let _ = view.open("span")
-                    view.class(token.class)
-                    view.text(token.text.clone())
-                    view.close()
-                }
-            }
-        } else {
-            view.text(state.preview.text.clone())
-        }
-    } else {
-        view.text("")
-    }
-    view.close()
-    let _ = view.open("div")
-    view.id("image")
-    view.bool_attr("hidden", state.preview.kind != .Image)
-    let _ = view.open("img")
-    view.id("preview")
-    view.hook("imagePreview")
-    view.attr("alt", state.active_path.clone())
-    view.close()
-    view.close()
-    view.close()
-}
-
-priv fn draw_workspace(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
-    let path_label = if has_repo {
-        if !state.active_path.is_empty() { state.active_path.clone() }
-        else if repo.files.len() == 0u64 { "No tracked files" }
-        else { "" }
-    } else { "" }
-    let size_label = if state.preview.kind != .None { format_byte_count(state.preview_size) } else { "" }
-    let _ = view.open("section")
-    view.id("workspace")
-    view.bool_attr("hidden", !has_repo)
-    if has_repo && state.mobile != .Unknown { view.style_attr("visibility:visible") }
-    draw_workspace_nav(state, has_repo, repo, mut view)
-    let _ = view.open("main")
-    view.class(if state.browse { "browse" } else { "" })
-    view.memo(1u64, state.content_revision) { subtree =>
-        draw_file_sidebar(state, has_repo, repo, mut subtree)
-    }
-    view.memo(2u64, state.content_revision) { subtree =>
-        draw_preview_pane(state, path_label, size_label, mut subtree)
-    }
-    view.close()
-    view.close()
-}
-
-priv fn draw_commit_row(mut view: web.View<Msg>, commit: Revision, index: u64, repo: Manifest) {
-    let _ = view.open("button")
-    view.key(commit.oid.clone())
-    view.title_attr(commit.oid.clone())
-    view.attr("data-oid", commit.oid.clone())
-    if commit.oid == repo.sha { view.attr("aria-current", "true") }
-    view.on_click(Msg.CheckoutCommit(index))
-    let _ = view.open("code")
-    view.text(prefix_text(commit.oid, 8u64))
-    view.close()
-    let _ = view.open("span")
-    let prefix = if commit.oid == repo.tip { "Latest · " } else { "" }
-    view.text("${prefix}${commit.title}")
-    view.close()
-    view.close()
-}
-
-priv fn draw_empty_state(state: AppState, visible: bool, mut view: web.View<Msg>) {
-    let _ = view.open("section")
-    view.id("empty")
-    view.bool_attr("hidden", !visible)
-    let _ = view.open("h1")
-    view.text("Get Started")
-    view.close()
-    let _ = view.open("p")
-    view.class("lede")
-    view.text("Clone any public Git repository to browse its files, commits, and history.")
-    view.close()
-    let _ = view.open("p")
-    view.class("lede")
-    view.text("Everything stays in this browser's OPFS and is built on Blood's native Git library.")
-    view.close()
-    let _ = view.open("button")
-    view.id("clone-blood")
-    view.bool_attr("disabled", state.busy)
-    view.on_click(Msg.CloneBlood)
-    view.text("Clone Blood")
-    view.close()
-    let _ = view.open("p")
-    view.class("hint")
-    view.text("github.com/anomalyco/blood")
-    view.close()
-    view.close()
-}
-
-priv fn draw_remove_dialog(state: AppState, repo: Manifest, mut view: web.View<Msg>) {
-    let _ = view.open("dialog")
-    view.id("removeDialog")
-    view.hook("modal")
-    view.attr("data-visible", if state.confirming_removal { "true" } else { "false" })
-    view.aria_label("Remove repository")
-    let _ = view.open("p")
-    view.text("Remove the local copy of ${repo.name}?")
-    view.close()
-    let _ = view.open("button")
-    view.on_click(Msg.CancelRemoval)
-    view.text("Cancel")
-    view.close()
-    let _ = view.open("button")
-    view.on_click(Msg.ConfirmRemoval)
-    view.text("Remove local copy")
-    view.close()
-    view.close()
-}
-
-priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
-    let _ = view.open("dialog")
-    view.id("historyDialog")
-    view.hook("modal")
-    view.attr("data-visible", if state.history_open { "true" } else { "false" })
-    view.aria_label("Commits")
-    let _ = view.open("div")
-    view.id("historyHead")
-    let _ = view.open("strong")
-    view.text(if has_repo && !repo.branch.is_empty() { repo.branch.clone() } else { "Commits" })
-    view.close()
-    let _ = view.open("button")
-    view.id("close")
-    view.bool_attr("disabled", state.working || state.busy)
-    view.on_click(Msg.CloseHistory)
-    view.text("Close")
-    view.close()
-    view.close()
-    let _ = view.open("form")
-    view.id("checkout")
-    view.on_submit(Msg.CheckoutSubmit)
-    let _ = view.open("input")
-    view.aria_label("Commit hash")
-    view.placeholder("Commit hash")
-    view.attr("autocomplete", "off")
-    view.attr("autocapitalize", "none")
-    view.attr("spellcheck", "false")
-    view.bool_attr("required", true)
-    view.bool_attr("disabled", state.working || state.busy)
-    view.prop_str("value", state.checkout_hash.clone())
-    view.on_input(Msg.HashInput)
-    view.close()
-    let _ = view.open("button")
-    view.bool_attr("disabled", state.working || state.busy)
-    view.text("Check out")
-    view.close()
-    view.close()
-    let _ = view.open("div")
-    view.id("notice")
-    view.role("status")
-    view.text(state.notice.clone())
-    view.close()
-    let _ = view.open("div")
-    view.id("log")
-    if has_repo {
-        for i in 0..repo.commits.len() {
-            draw_commit_row(mut view, repo.commits[i].clone(), i, repo)
-        }
-    }
-    view.close()
-    view.close()
-}
-
-pub fn draw(state: AppState, mut view: web.View<Msg>) {
-    let repo_idx = current_index(state)
-    let has_repo = match repo_idx { .Some(_) => true, .None => false }
-    let repo = match repo_idx {
-        .Some(i) => state.repos[i].clone(),
-        .None => Manifest.empty(),
-    }
-    draw_header(state, mut view)
-    draw_status(state, mut view)
-    draw_empty_state(state, !has_repo, mut view)
-    draw_workspace(state, has_repo, repo, mut view)
-    draw_remove_dialog(state, repo, mut view)
-    draw_history_dialog(state, has_repo, repo, mut view)
-}
-
-// ---------------------------------------------------------------------------
-// Filesystem backing
-// ---------------------------------------------------------------------------
-
-/// Swap this single bundle to `{ std.sys.MemFs }` to run Git entirely in memory.
-pub bundle Store = { opfs.Fs }
-
-// ---------------------------------------------------------------------------
-// Exported SPA ABI
-// ---------------------------------------------------------------------------
-
-/// Creates the boxed SPA state. Initial state is loaded from OPFS in `bw_mount`.
-@export("bw_open")
-pub fn bw_open(init_bytes: [u8]) -> u64 {
-    let state = AppState.blank()
-    let initial_mode = std.text.from_utf8_lossy(init_bytes)
-    if initial_mode == "mobile" {
-        state.mobile = .Mobile
-    } else if initial_mode == "desktop" {
-        state.mobile = .Desktop
-    }
-    std.hot.box_new<web.IslandHost<AppState, Msg>>(web.IslandHost.new<AppState, Msg>(state))
-}
-
-@export("bw_close")
-pub fn bw_close(handle: u64) -> u32 {
-    if std.hot.try_box_drop<web.IslandHost<AppState, Msg>>(handle) { 1u32 } else { 0u32 }
-}
-
-@export("bw_mount")
-pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
-    provide { Store, Images } {
-        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-        island.cmds.clear()
-        initialize(mut island.state, mut island.cmds)
-        let next = island.begin_view()
-        draw(island.state, mut next)
-        let n = island.mount(move next, mut out)
-        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-        n
-    }
-}
-
-/// An action-producing reducer emits no commands or DOM changes. Replace its
-/// empty batch with the completed operation's patch in this same worker call.
-@export("bw_event")
-pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
-    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-    let n = island.dispatch(slot, std.text.from_utf8_lossy(payload), on, draw, mut out)
-    let action = std.mem.replace(mut island.state.action, RepoAction.None)
-    match action {
-        .None => (),
-        work => {
-            provide { Store, Images } {
-                run_action(mut island.state, move work, mut island.cmds)
-            }
-            n = island.settle(true, on, draw, mut out)
-        }
-    }
-    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-    n
-}
-
-@export("bw_notify")
-pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
-    provide { Store, Images, Http } {
-        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-        let event = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
-        island.cmds.clear()
-        let dirty = notify(mut island.state, event, mut island.cmds)
-        let n = island.settle(dirty, on, draw, mut out)
-        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-        n
-    }
-}
-
-@export("bw_flush")
-pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-    let n = island.flush(mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-    n
 }

@@ -1,0 +1,82 @@
+/// Blood Web entry points. This is where the example chooses its filesystem.
+namespace viewer
+
+/// Swap this single bundle to `{ std.sys.MemFs }` to run Git entirely in memory.
+pub bundle Store = { opfs.Fs }
+
+// ---------------------------------------------------------------------------
+// Exported SPA ABI
+// ---------------------------------------------------------------------------
+
+/// Creates the boxed SPA state. Initial state is loaded from OPFS in `bw_mount`.
+@export("bw_open")
+pub fn bw_open(init_bytes: [u8]) -> u64 {
+    let state = AppState {}
+    let initial_mode = std.text.from_utf8_lossy(init_bytes)
+    if initial_mode == "mobile" {
+        state.mobile = .Mobile
+    } else if initial_mode == "desktop" {
+        state.mobile = .Desktop
+    }
+    std.hot.box_new<web.IslandHost<AppState, Msg>>(web.IslandHost.new<AppState, Msg>(state))
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<web.IslandHost<AppState, Msg>>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    provide { Store, Images } {
+        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
+        island.cmds.clear()
+        initialize(mut island.state, mut island.cmds)
+        let next = island.begin_view()
+        draw(island.state, mut next)
+        let n = island.mount(move next, mut out)
+        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
+        n
+    }
+}
+
+/// An action-producing reducer emits no commands or DOM changes. Replace its
+/// empty batch with the completed operation's patch in this same worker call.
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
+    let n = island.dispatch(slot, std.text.from_utf8_lossy(payload), on, draw, mut out)
+    let action = std.mem.replace(mut island.state.action, RepoAction.None)
+    match action {
+        .None => (),
+        work => {
+            provide { Store, Images } {
+                run_action(mut island.state, move work, mut island.cmds)
+            }
+            n = island.settle(true, on, draw, mut out)
+        }
+    }
+    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
+    n
+}
+
+@export("bw_notify")
+pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+    provide { Store, Images, Http } {
+        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
+        let event = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
+        island.cmds.clear()
+        let dirty = notify(mut island.state, event, mut island.cmds)
+        let n = island.settle(dirty, on, draw, mut out)
+        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
+        n
+    }
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
+    let n = island.flush(mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
+    n
+}
