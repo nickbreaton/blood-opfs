@@ -18,6 +18,8 @@ function fail(status) { throw Object.assign(new Error('OPFS'), {status}) }
 
 // Flags sent by `handle` in opfs.blood.
 const READ = 1, WRITE = 2, CREATE = 4, EXCLUSIVE = 8, TRUNCATE = 16, APPEND = 32
+// Flags sent by `lock`.
+const LOCK_SHARED = 1, LOCK_EXCLUSIVE = 2, LOCK_NO_WAIT = 4
 
 /**
  * Start a Blood module with `directory` as its `/`.
@@ -90,11 +92,29 @@ class OpenFile {
     await this.commit()
     return this.snapshot ??= await this.handle.getFile()
   }
+  // Another tab may have changed the file.
+  async refresh() {
+    await this.commit()
+    this.snapshot = null
+    this.size = (await this.file()).size
+  }
+}
+
+// Wait for a lock from the Web Locks API, which every tab of the site shares.
+// Returns a function that releases it, or null if `ifAvailable` found it taken.
+function acquireLock(name, options) {
+  return new Promise((resolve, reject) => {
+    const held = navigator.locks.request(name, options, lock => {
+      if (!lock) return resolve(null)
+      return new Promise(release => resolve(async () => { release(); await held }))
+    })
+    held.catch(reject)
+  })
 }
 
 class FileSystem {
   open = new Map() // normalized path -> OpenFile
-  descriptors = new Map() // number -> {key, file, flags, position}
+  descriptors = new Map() // number -> {key, file, flags, position, lock}
   nextDescriptor = 10
   output = null // bytes waiting for opfs_take
   meta = [0n, 0n, 0n] // is directory, modified time in ns, inode
@@ -120,8 +140,9 @@ class FileSystem {
       case 'close':
         this.descriptors.delete(fd)
         if (--file.descriptors === 0) this.open.delete(key)
-        await file.commit()
+        try { await file.commit() } finally { await descriptor.lock?.release() }
         return 0
+      case 'lock': return this.lock(descriptor, at)
       case 'stat': return this.stat(key, await file.file())
       case 'sync': await file.commit(); return 0
       case 'read': // the whole file
@@ -153,6 +174,26 @@ class FileSystem {
         return 0
       default: fail(INVALID)
     }
+  }
+
+  async lock(descriptor, flags) {
+    const {key, file} = descriptor
+    const mode = flags & LOCK_SHARED ? 'shared' : flags & LOCK_EXCLUSIVE ? 'exclusive' : null
+    if (descriptor.lock?.mode === mode) return 0
+    if (descriptor.lock) {
+      await file.commit() // The next holder must see these writes.
+      await descriptor.lock.release()
+      descriptor.lock = null
+    }
+    if (!mode) return 0
+    // Name the lock after the full OPFS path, so it matches however the directory was mounted.
+    const opfs = await navigator.storage.getDirectory()
+    const base = await opfs.resolve(this.root) ?? [this.root.name]
+    const release = await acquireLock(['opfs:', ...base, key].join('/'), {mode, ifAvailable: !!(flags & LOCK_NO_WAIT)})
+    if (!release) fail(WOULD_BLOCK)
+    descriptor.lock = {mode, release}
+    await file.refresh()
+    return 0
   }
 
   // Requests on a path.
@@ -240,10 +281,7 @@ class FileSystem {
       await writer.abort().catch(() => {})
       throw error
     }
-    if (open) {
-      open.snapshot = null
-      open.size = (await open.file()).size
-    }
+    await open?.refresh()
   }
 
   async copyFile(source, key, target) {
