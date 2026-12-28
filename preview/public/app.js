@@ -26,6 +26,11 @@ const events = new ReadableStream({
   },
 }).getReader()
 
+// Browsers outline some clicked elements too, so track whether the keyboard is in use.
+const {classList} = document.documentElement
+addEventListener('keydown', event => { if (event.key === 'Tab') classList.add('keyboard') }, true)
+addEventListener('pointerdown', () => classList.remove('keyboard'), true)
+
 function releaseImage(image) {
   const url = image.getAttribute('src')
   image.removeAttribute('src')

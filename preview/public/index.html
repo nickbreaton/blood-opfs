@@ -31,6 +31,9 @@
 
     [hidden] { display: none !important; }
 
+    /* app.js adds this class while Tab is moving the focus. */
+    :root:not(.keyboard) :focus { outline: none; }
+
     header, form, nav, .path {
       display: flex;
       align-items: center;
