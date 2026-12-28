@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Blood Web preview into public/. Requires Blood and no npm packages.
+# Build the Blood Web example into public/. Requires Blood and no npm packages.
 set -eu
 cd "$(dirname "$0")"
 
@@ -11,7 +11,7 @@ blood build viewer.run \
   --emit cdylib \
   --target wasm32-unknown-unknown \
   --opt z
-blood build preview_server.main -o "$tmp/serve"
+blood build example_server.main -o "$tmp/serve"
 
 cp "$tmp/app.wasm" public/app.wasm
 cp "$tmp/serve" serve

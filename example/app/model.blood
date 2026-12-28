@@ -1,4 +1,4 @@
-/// In-memory preview data models.
+/// In-memory data models.
 namespace viewer
 
 /// Repository metadata loaded from the repository config (`<repo-id>/git/config`).

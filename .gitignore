@@ -1,5 +1,5 @@
 node_modules/
-preview/public/app.wasm
-preview/public/blood-dom.js
-preview/serve
-preview/public/opfs.blood.js
+example/public/app.wasm
+example/public/blood-dom.js
+example/serve
+example/public/opfs.blood.js

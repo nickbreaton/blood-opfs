@@ -252,7 +252,7 @@ pub fn update_clone(mut state: AppState, number: u32, event: CloneEvent, mut cmd
     } catch {
         CloneStopped { message, reason } => stop_clone(mut state.clones[i], message, reason, mut cmds),
         std.sys.IoError { .. } => stop_clone(mut state.clones[i], "Could not use browser storage.", .Storage, mut cmds),
-        git.Error.ObjectTooLarge { .. } => stop_clone(mut state.clones[i], "This repository is too large for the preview.", .Failed, mut cmds),
+        git.Error.ObjectTooLarge { .. } => stop_clone(mut state.clones[i], "This repository is too large for this example.", .Failed, mut cmds),
         e => stop_clone(mut state.clones[i], "Blood Git failed: ${std.text.show(e)}", .Failed, mut cmds),
     }
     true

@@ -6,7 +6,7 @@ const PACK_HEADER_BYTES: u64 = 12u64
 const SHA1_BYTES: u64 = 20u64
 const OBJ_OFS_DELTA: u8 = 6u8
 const OBJ_REF_DELTA: u8 = 7u8
-/// The index format needs a second offset table beyond this. The preview does not write one.
+/// The index format needs a second offset table beyond this. The example does not write one.
 const MAX_PACK_OFFSET: u64 = 0x7fff_ffffu64
 /// One unpacked file must fit in memory.
 const MAX_OBJECT_BYTES: u64 = 268435456u64

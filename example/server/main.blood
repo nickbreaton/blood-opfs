@@ -1,11 +1,11 @@
-/// Serves the preview's files and forwards its Git downloads, written in Blood on `pkg/http`.
-/// Run from `preview/` (or pass a directory as the first argument); listens on 127.0.0.1:5192.
-namespace preview_server
+/// Serves the example's files and forwards its Git downloads, written in Blood on `pkg/http`.
+/// Run from `example/` (or pass a directory as the first argument); listens on 127.0.0.1:5192.
+namespace example_server
 
 const PORT: u16 = 5192u16
 
-/// Serves only the browser assets the preview needs, and Git requests under `/git/`.
-priv layer Preview(public_dir: str): http.Exchange needs { std.sys.Fs } {
+/// Serves only the browser assets the example needs, and Git requests under `/git/`.
+priv layer Example(public_dir: str): http.Exchange needs { std.sys.Fs } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add(.Get, "/", 0u32)?
         routes.add(.Get, "/app.js", 1u32)?
@@ -55,7 +55,7 @@ priv fn forward_git(request: http.Request) -> http.Outcome {
             if request.header(name) is .Some(value) { upstream = upstream.with_header(name, value)? }
         }
         // Some servers only answer clients that look like Git.
-        upstream = upstream.with_header("User-Agent", "git/blood-preview")?
+        upstream = upstream.with_header("User-Agent", "git/blood-example")?
     } catch {
         problem => return .Reply(http.Response.text(400u16, std.text.show(problem)))
     }
@@ -71,7 +71,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             http.PipeLane.Live(http.PipeConfig {}),
             // Server features this example does not use.
             http.WorkerLane.None, http.SseHub.None, http.Ticker.None,
-            Preview(public_dir),
+            Example(public_dir),
         } {
             std.sys.Stdio.write_out("http://127.0.0.1:${PORT}/\n")?
             let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT })?

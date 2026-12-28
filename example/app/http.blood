@@ -2,7 +2,7 @@
 /// at once while the page stays usable. Packs go straight into files.
 namespace viewer
 
-/// The preview server forwards these requests, because Git servers refuse other websites.
+/// The example server forwards these requests, because Git servers refuse other websites.
 const GIT_PROXY: str = "/git/"
 const SHA1_HEX_LENGTH: u64 = 40u64
 

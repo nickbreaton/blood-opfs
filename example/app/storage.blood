@@ -32,7 +32,7 @@ priv fn split_config_line(line: str) -> Option<(str, str)> {
     .Some((key, value))
 }
 
-/// Reads the preview keys from `<id>/git/config`. Unknown sections/keys are ignored so a
+/// Reads the example's keys from `<id>/git/config`. Unknown sections/keys are ignored so a
 /// standard Git config remains valid.
 pub fn read_repo_config(id: str) -> RepoConfig needs { std.sys.Fs } {
     let config = RepoConfig.default()
@@ -72,7 +72,7 @@ pub fn read_repo_config(id: str) -> RepoConfig needs { std.sys.Fs } {
     config
 }
 
-/// Writes only standard Git config sections plus the preview's small `[preview]` section.
+/// Writes only standard Git config sections plus the example's small `[preview]` section.
 pub fn write_repo_config(id: str, config: RepoConfig) -> bool needs { std.sys.Fs } {
     let git_dir = "$id/git"
     std.sys.Fs.make_dir_all(git_dir) catch { std.sys.IoError { .. } => return false }

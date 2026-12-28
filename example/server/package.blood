@@ -1,7 +1,7 @@
 Package {
-    name: "preview_server",
+    name: "example_server",
     src: ".",
-    entry: "preview_server.main",
+    entry: "example_server.main",
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
     deps: [
         Dep {

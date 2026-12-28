@@ -1,4 +1,4 @@
-/// Blood Web SPA for the repository preview. Emits BWOP
+/// Blood Web SPA for the repository browser. Emits BWOP
 /// patches to `blood-dom.js`, and keeps all repository, selection and UI state in Blood.
 namespace viewer
 
