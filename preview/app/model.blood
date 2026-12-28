@@ -10,9 +10,9 @@ pub struct Manifest {
     @std.Json(default: true) pub id: str,
     /// Normalized HTTPS clone URL.
     @std.Json(default: true) pub url: str,
-    /// Branch fetched from the remote; empty until the first fetch reports it.
+    /// Default branch at clone time.
     @std.Json(default: true) pub branch: str,
-    /// Commits requested from the remote, increased on each fetch.
+    /// History depth requested at clone time.
     @std.Json(default: true) pub depth: u64,
     /// Commit currently checked out in `git/HEAD` (detached).
     @std.Json(default: true) pub sha: str,

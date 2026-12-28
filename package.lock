@@ -93,8 +93,8 @@ Lock {
       name: "web"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "0cad9e775519704e4b986a0b8c9a15ffa6078bd4"
-      hash: "blake3:7994f26ef290f13a792c46e665f8edc46ca5b093ab8c6f0d403583c1905bc613"
+      commit: "3f1b2592314d5529a44578bd515bc5dcc8f164f1"
+      hash: "blake3:1a30d41279d17007b8bea1be6464e5f6efca6744e3a5fa246da7f72dbc116b23"
       path: "pkg/web"
     }
   ]

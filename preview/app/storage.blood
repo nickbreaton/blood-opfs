@@ -1,40 +1,9 @@
-/// Repository manifests, saved selection, and the bridge from UI actions to `run_git`.
+/// Repository configuration, workspace selection and legacy migrations.
 ///
 /// OPFS stores only repositories: each `<id>/git` is a bare-style Git directory. Display
 /// metadata lives in that repository's Git config and standard remote-tracking refs, never
 /// in sidecar files beside the repository.
 namespace viewer
-
-// ---------------------------------------------------------------------------
-// Git command bridge
-// ---------------------------------------------------------------------------
-
-pub fn run_git_request(id: str, action: str, arg: str, pack: [u8]) -> std.Result<Vec<u8>, str> needs { std.sys.Fs } {
-    try {
-        .Ok(run_git("$id/git", action, arg, pack)?)
-    } catch {
-        git.Error.InvalidOid => .Err("No unique local commit matches this hash. Fetch more history or use a longer hash."),
-        git.Error.ObjectNotFound => .Err("No unique local commit matches this hash. Fetch more history or use a longer hash."),
-        git.Error.AmbiguousPrefix => .Err("No unique local commit matches this hash. Fetch more history or use a longer hash."),
-        git.Error.BadPack { .. } => .Err("Blood Git failed: malformed pack."),
-        git.Error.BadDelta { .. } => .Err("Blood Git failed: malformed delta."),
-        git.Error.DecompressFailed => .Err("Blood Git failed: could not decompress objects."),
-        git.Error.ChecksumMismatch => .Err("Blood Git failed: checksum mismatch."),
-        git.Error.ObjectTooLarge { .. } => .Err("Blood Git failed: repository is too large for the preview."),
-        std.sys.IoError { .. } => .Err("Blood Git failed: filesystem error."),
-        e => .Err(std.text.show(e)),
-    }
-}
-
-pub fn decode_snapshot(bytes: Vec<u8>) -> std.Result<GitSnapshot, str> {
-    let text = std.text.from_utf8(bytes) catch {
-        std.Malformed { .. } => return .Err("Blood Git failed: invalid response."),
-    }
-    let snapshot = std.json.decode<GitSnapshot>(text) catch {
-        std.json.Bad { .. } => return .Err("Blood Git failed: invalid response."),
-    }
-    .Ok(snapshot)
-}
 
 // ---------------------------------------------------------------------------
 // Repository config (inside each Git directory)
@@ -67,16 +36,7 @@ pub fn RepoConfig.default() -> RepoConfig {
 }
 
 priv fn split_config_line(line: str) -> Option<(str, str)> {
-    let equals: u64 = 0u64
-    let found = for i in 0..line.len() {
-        if line.byte(i) == '=' {
-            equals = i
-            break true
-        }
-    } else {
-        false
-    }
-    if !found { return .None }
+    let equals = line.find("=") catch { NotFound { .. } => return .None }
     let key = line[0..equals].trim().clone()
     let value = line[equals + 1u64..line.len()].trim().clone()
     .Some((key, value))
@@ -116,29 +76,11 @@ pub fn read_repo_config(id: str) -> RepoConfig needs { std.sys.Fs } {
             } else if key == "current" {
                 config.current = value == "1" || value == "true"
             } else if key == "files" {
-                let parsed: Vec<str> = []
-                let ok = try {
-                    parsed = std.json.decode<Vec<str>>(value)?
-                    true
-                } catch {
-                    std.json.Bad { .. } => false,
-                }
-                if ok {
-                    config.files = parsed
-                    config.has_files = true
-                }
+                config.files = std.json.decode<Vec<str>>(value) catch { std.json.Bad { .. } => continue }
+                config.has_files = true
             } else if key == "commits" {
-                let parsed_commits: Vec<Revision> = []
-                let ok = try {
-                    parsed_commits = std.json.decode<Vec<Revision>>(value)?
-                    true
-                } catch {
-                    std.json.Bad { .. } => false,
-                }
-                if ok {
-                    config.commits = parsed_commits
-                    config.has_commits = true
-                }
+                config.commits = std.json.decode<Vec<Revision>>(value) catch { std.json.Bad { .. } => continue }
+                config.has_commits = true
             }
         }
     }
@@ -198,48 +140,36 @@ priv fn write_shallow_file(id: str, oids: Vec<str>) -> bool needs { std.sys.Fs }
     true
 }
 
-priv fn restore_shallow_file(path: str, previous: Vec<u8>) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.write(path, previous) catch { std.sys.IoError { .. } => return false }
-    true
-}
-
-priv fn remove_shallow_file(path: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.remove(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return true,
-        std.sys.IoError { .. } => return false,
+/// The caller owns a new directory and removes it on any clone failure.
+pub fn finish_clone(id: str, download: DownloadedPack) -> std.Result<GitSnapshot, str> needs { std.sys.Fs } {
+    let base = "$id/git"
+    let tip = download.tip.clone()
+    let branch = download.branch.clone()
+    if !write_shallow_file(id, download.shallow) {
+        return .Err("Could not record shallow history.")
     }
-    true
-}
-
-priv fn restore_shallow_state(had_previous: bool, path: str, previous: Vec<u8>) -> bool needs { std.sys.Fs } {
-    if had_previous { restore_shallow_file(path, previous) } else { remove_shallow_file(path) }
-}
-
-/// Records shallow boundaries, imports the pack, then writes the standard origin refs.
-/// The previous shallow file is restored if import or ref writing fails.
-pub fn import_pack(id: str, tip: str, branch: str, pack: [u8], shallow: Vec<str>) -> std.Result<Vec<u8>, str> needs { std.sys.Fs } {
-    let path = "$id/git/shallow"
-    let had_previous = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    let previous = if had_previous {
-        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
-    } else {
-        []
-    }
-    if !write_shallow_file(id, shallow) {
-        return .Err("Blood Git failed: could not record shallow boundary.")
-    }
-    match run_git_request(id, "import", tip, pack) {
-        .Ok(bytes) => {
-            if !write_origin_refs("$id/git", tip, branch) {
-                let _ = restore_shallow_state(had_previous, path, previous)
-                return .Err("Blood Git failed: could not record remote branch.")
-            }
-            .Ok(bytes)
+    try {
+        import_repo_pack(base, tip, download.pack.view_of())?
+        if !write_origin_refs(base, tip, branch) {
+            return .Err("Could not record remote branch.")
         }
-        .Err(message) => {
-            let _ = restore_shallow_state(had_previous, path, previous)
-            .Err(message)
-        }
+        let repo = git.open_bare(base)?
+        let store = git.object.Store.open(repo)?
+        let oid = git.Oid.parse(tip)?
+        let commit = store.read_commit(oid)?
+        .Ok(GitSnapshot {
+            sha: tip.clone(), tip: tip.clone(), branch: branch.clone(),
+            files: list_tree_files(mut store, commit.tree)?,
+            commits: load_history(mut store, oid)?,
+        })
+    } catch {
+        git.Error.BadPack { .. } => .Err("Blood Git failed: malformed pack."),
+        git.Error.BadDelta { .. } => .Err("Blood Git failed: malformed delta."),
+        git.Error.DecompressFailed => .Err("Blood Git failed: could not decompress objects."),
+        git.Error.ChecksumMismatch => .Err("Blood Git failed: checksum mismatch."),
+        git.Error.ObjectTooLarge { .. } => .Err("Blood Git failed: repository is too large for the preview."),
+        std.sys.IoError { .. } => .Err("Blood Git failed: filesystem error."),
+        e => .Err(std.text.show(e)),
     }
 }
 
@@ -302,36 +232,6 @@ priv fn legacy_clone_url(name: str) -> str {
 }
 
 /// Copies one validated legacy pack/index file; a rejected file is skipped.
-priv fn copy_legacy_pack(id: str, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    try {
-        let _ = run_git("$id/git", "legacy", name, bytes)?
-        true
-    } catch {
-        git.Error.NotARepo => false,
-        git.Error.BadGitFile => false,
-        git.Error.InvalidOid => false,
-        git.Error.ObjectNotFound => false,
-        git.Error.AmbiguousPrefix => false,
-        git.Error.BadObject { .. } => false,
-        git.Error.BadPack { .. } => false,
-        git.Error.BadPackIndex { .. } => false,
-        git.Error.BadDelta { .. } => false,
-        git.Error.DeltaDepthExceeded => false,
-        git.Error.DeltaCycle => false,
-        git.Error.ObjectTooLarge { .. } => false,
-        git.Error.ChecksumMismatch => false,
-        git.Error.DecompressFailed => false,
-        git.Error.RefNotFound => false,
-        git.Error.BadRef => false,
-        git.Error.RefLoop => false,
-        git.Error.BadRevSpec => false,
-        git.Error.PathNotFound => false,
-        git.Error.UnsupportedFormat => false,
-        git.Error.Index { .. } => false,
-        std.sys.IoError { .. } => false,
-    }
-}
-
 /// Older previews stored the original `.git` packs under `<id>/repo/.git`; copy them once.
 priv fn migrate_legacy_packs(id: str) needs { std.sys.Fs } {
     let packs = "$id/repo/.git/objects/pack"
@@ -340,7 +240,7 @@ priv fn migrate_legacy_packs(id: str) needs { std.sys.Fs } {
         let name = entry.name.clone()
         if entry.kind != .File || !is_pack_filename(name) { continue }
         let bytes = std.sys.Fs.read("$packs/$name") catch { std.sys.IoError { .. } => continue }
-        let _ = copy_legacy_pack(id, name, bytes)
+        copy_legacy_pack_file("$id/git", name, bytes) ?? continue
     }
 }
 
@@ -356,7 +256,7 @@ priv fn migrate_manifest_repo(id: str, manifest: Manifest, legacy: Selection) ne
     let branch = if manifest.branch.is_empty() { "main" } else { manifest.branch.clone() }
     let tip = if manifest.tip.is_empty() { manifest.sha.clone() } else { manifest.tip.clone() }
     if !manifest.sha.is_empty() {
-        let _ = run_git_request(id, "attach", "${manifest.sha} ${tip}", [])
+        write_ref_file("$id/git", "HEAD", manifest.sha) catch { std.sys.IoError { .. } => return }
     }
     if !tip.is_empty() { let _ = write_origin_refs("$id/git", tip, branch) }
     let last_path = legacy.paths.get_cloned_str(id) ?? ""
@@ -410,37 +310,23 @@ pub fn load_workspace() -> LoadedWorkspace needs { std.sys.Fs } {
         }
         let config = read_repo_config(id)
         if config.url.is_empty() { continue }
-        let bytes = match run_git_request(id, "metadata", "", []) {
-            .Ok(value) => value,
-            .Err(message) => continue,
-        }
-        let snapshot = match decode_snapshot(bytes) {
-            .Ok(value) => value,
-            .Err(message) => continue,
-        }
+        let snapshot = repo_metadata(id) ?? continue
         let files = if config.has_files {
             config.files.clone()
         } else {
-            let file_bytes = match run_git_request(id, "files", "", []) {
-                .Ok(value) => value,
-                .Err(message) => continue,
-            }
-            let file_snapshot = match decode_snapshot(file_bytes) {
-                .Ok(value) => value,
-                .Err(message) => continue,
-            }
+            let files_from_tree = list_files(id) ?? continue
             let cached = RepoConfig {
                 url: config.url.clone(),
                 depth: config.depth,
                 last_path: config.last_path.clone(),
                 current: config.current,
-                files: file_snapshot.files.clone(),
+                files: files_from_tree.clone(),
                 has_files: true,
                 commits: config.commits.clone(),
                 has_commits: config.has_commits,
             }
             let _ = write_repo_config(id, cached)
-            file_snapshot.files
+            files_from_tree
         }
         let repo = Manifest {
             name: repo_name_from_url(config.url),

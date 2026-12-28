@@ -37,6 +37,19 @@ long long view_http_length(void) {
 void view_http_take(int out_ptr, int out_len) {
     viewer_http_host_take(out_ptr, out_len);
 }
+
+// Borrow the image and MIME slices for this call. The worker writes the
+// UTF-8 Blob URL into out and returns its byte count, or zero on failure.
+VIEWER_IMPORT("viewer_image_url")
+extern long long viewer_image_url_host(
+    int bytes_ptr, int bytes_len, int mime_ptr, int mime_len, int out_ptr, int out_len
+);
+
+long long view_image_url(
+    int bytes_ptr, int bytes_len, int mime_ptr, int mime_len, int out_ptr, int out_len
+) {
+    return viewer_image_url_host(bytes_ptr, bytes_len, mime_ptr, mime_len, out_ptr, out_len);
+}
 #else
 typedef int viewer_http_unused;
 #endif

@@ -1,0 +1,151 @@
+/// Clone-only adapter for upload-pack. The native store requires an index
+/// alongside the downloaded pack, and pkg/git only reads existing indexes.
+namespace viewer
+
+const MAX_PACK_OBJECTS: u32 = 100000u32
+const MAX_U32_OFFSET: u64 = 0xffff_ffffu64
+const MAX_INFLATED_BYTES: u64 = 268435456u64
+const SHA1_BYTES: u64 = 20u64
+const OBJ_OFS_DELTA: u8 = 6u8
+const OBJ_REF_DELTA: u8 = 7u8
+
+pub fn import_repo_pack(base: str, tip: str, pack: [u8]) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let index = build_pack_index(pack)?
+    let id = git.Oid.parse(tip)?
+    let pack_dir = "$base/objects/pack"
+    std.sys.Fs.make_dir_all(pack_dir)?
+    let prefix = "$pack_dir/pack-${id.to_hex()}"
+    std.sys.Fs.write("${prefix}.pack", pack.to_vec())?
+    std.sys.Fs.write("${prefix}.idx", index)?
+    write_ref_file(base, "HEAD", tip)?
+}
+
+/// `upload-pack` sends a self-contained `.pack` without a `.idx`. Native `git` is a
+/// read-only pack reader, so build the v2 index here using its validated entry layout
+/// and OID/delta helpers, then hand the pair to `git.object.Store`.
+@derive(Copy)
+priv struct PackIndexEntry {
+    oid: git.Oid,
+    offset: u32,
+    crc: u32,
+}
+
+priv fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let hash = std.crypto.Sha1.new()
+    hash.update(data)
+    hash.finish()
+}
+
+priv fn build_pack_index(pack: [u8]) -> Vec<u8> fails { git.Error } {
+    let count = git.pack.validate_pack_header(.Sha1, pack, pack.len)?
+    let pack_end = pack.len - SHA1_BYTES
+
+    // The trailer is the SHA-1 of every byte before it.
+    let checksum = sha1_digest(pack[0..pack_end])
+    for j in 0..SHA1_BYTES {
+        if checksum[j] != pack[pack_end + j] { fail .ChecksumMismatch }
+    }
+    if count > MAX_PACK_OBJECTS { fail .ObjectTooLarge { size: count.to_u64() } }
+
+    let offsets: Map<u64, u64> = Map.new()
+    let index_by_oid: Map<git.Oid, u64> = Map.new()
+    let objects: Vec<git.object.Object> = []
+    let entries: Vec<PackIndexEntry> = []
+    let fanout: [u32; 256] = [0; 256]
+    let cursor: u64 = 12u64
+    let total_inflated: u64 = 0u64
+    let scratch = std.compress.deflate.InflateScratch.new()
+
+    for object_index in 0..count.to_u64() {
+        let entry_start = cursor
+        if cursor >= pack_end { fail .BadPack { at: cursor } }
+        if entry_start > MAX_U32_OFFSET { fail .ObjectTooLarge { size: entry_start } }
+
+        // Entry header: 3-bit type, variable-length inflated size.
+        let byte = pack[cursor]
+        let tag = (byte >> 4u8) & 7u8
+        let size = (byte & 15u8).to_u64()
+        let factor: u64 = 16u64
+        cursor += 1u64
+        while byte >= 128u8 {
+            if cursor >= pack_end || factor > MAX_INFLATED_BYTES { fail .BadPack { at: cursor } }
+            byte = pack[cursor]
+            size += (byte & 127u8).to_u64() * factor
+            factor *= 128u64
+            cursor += 1u64
+        }
+        if size > MAX_INFLATED_BYTES { fail .ObjectTooLarge { size: size } }
+
+        // Delta base: OFS_DELTA names an earlier pack offset, REF_DELTA an earlier OID.
+        let base_index = object_index
+        if tag == OBJ_OFS_DELTA {
+            if cursor >= pack_end { fail .BadPack { at: cursor } }
+            byte = pack[cursor]
+            cursor += 1u64
+            let distance = (byte & 127u8).to_u64()
+            while byte >= 128u8 {
+                if cursor >= pack_end || distance > entry_start { fail .BadPack { at: cursor } }
+                byte = pack[cursor]
+                cursor += 1u64
+                distance = (distance + 1u64) * 128u64 + (byte & 127u8).to_u64()
+            }
+            if distance > entry_start { fail .BadDelta { at: entry_start } }
+            base_index = offsets.get(entry_start - distance) catch { NotFound { .. } => fail .BadDelta { at: entry_start } }
+        } else if tag == OBJ_REF_DELTA {
+            if cursor + SHA1_BYTES > pack_end { fail .BadPack { at: cursor } }
+            let base_oid = git.Oid.from_bytes(.Sha1, pack[cursor..cursor + SHA1_BYTES])?
+            base_index = index_by_oid.get(base_oid) catch { NotFound { .. } => fail .BadDelta { at: entry_start } }
+            cursor += SHA1_BYTES
+        }
+
+        let data: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: size }
+        let inflate = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+            pack[cursor..pack_end], options, mut scratch, mut data,
+        ) catch { _ => fail .DecompressFailed }
+        if inflate.written != size { fail .BadPack { at: cursor } }
+        cursor += inflate.consumed
+
+        let kind = if base_index != object_index {
+            objects[base_index].kind
+        } else {
+            git.ObjectKind.from_pack_type(tag) ?? fail .BadPack { at: entry_start }
+        }
+        if base_index != object_index {
+            data = git.pack.apply_delta(objects[base_index].data.view_of(), data.view_of(), MAX_INFLATED_BYTES)?
+        }
+        total_inflated += data.len()
+        if total_inflated > MAX_INFLATED_BYTES { fail .ObjectTooLarge { size: total_inflated } }
+
+        let oid = git.Oid.hash_object(.Sha1, kind, data.view_of())
+        fanout[oid.byte(0).to_u64()] += 1u32
+        offsets.insert(entry_start, object_index)
+        index_by_oid.insert(oid, object_index)
+        entries.push(PackIndexEntry {
+            oid: oid,
+            offset: entry_start.to_u32(),
+            crc: std.hash.crc32(pack[entry_start..cursor]),
+        })
+        objects.push(git.object.Object { kind: kind, data: move data })
+    }
+    if cursor != pack_end { fail .BadPack { at: cursor } }
+
+    // idx v2: magic, version, fanout, sorted OIDs, CRCs, 32-bit offsets, checksums.
+    entries.sort_by { a, b => a.oid.cmp(b.oid) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0xff744f63u32)
+    out.push_u32_be(2u32)
+    let cumulative: u32 = 0u32
+    for j in 0..256u64 {
+        cumulative += fanout[j]
+        out.push_u32_be(cumulative)
+    }
+    for entry in entries {
+        for j in 0..SHA1_BYTES { out.push_byte(entry.oid.byte(j)) }
+    }
+    for entry in entries { out.push_u32_be(entry.crc) }
+    for entry in entries { out.push_u32_be(entry.offset) }
+    out.push_bytes(checksum)
+    out.push_bytes(sha1_digest(out.view_of()))
+    out.into_vec()
+}

@@ -1,0 +1,45 @@
+namespace viewer
+
+// These are request IDs we choose and Blood Web echoes back. They identify
+// the responsive layout subscription and the timer for deferred work.
+const LAYOUT_QUERY_ID: u32 = 1u32
+const WORK_TIMER_ID: u32 = 2u32
+
+priv fn schedule_work(mut cmds: web.Cmds<Msg>) {
+    cmds.timeout(WORK_TIMER_ID, 0u32)
+}
+
+priv shareable extern service Images {
+    fn create_url(bytes: [u8], mime: [u8], mut out: [u8]) -> i64 = "view_image_url"
+}
+
+/// Only the short URL crosses the Blood Web port. The worker copies the
+/// file into a Blob before the borrowed Git buffer goes out of scope.
+priv fn image_url(bytes: [u8], mime: str) -> str needs { Images } {
+    let out = std.bytes.Bytes.new()
+    let capacity = 1024u64
+    out.resize(capacity, 0u8)
+    let length = Images.create_url(bytes, std.bytes.of_str(mime).view_of(), mut out.slice_mut(0u64, capacity))
+    if length <= 0i64 { return "" }
+    std.text.from_utf8_lossy(out.view_of()[0..length.to_u64()])
+}
+
+priv fn clear_preview_image(mut cmds: web.Cmds<Msg>) {
+    cmds.port("preview", "")
+}
+
+priv fn reveal_selected_file(mut cmds: web.Cmds<Msg>) {
+    cmds.port("filesTree", "reveal")
+}
+
+priv fn scroll_tree_to_top(mut cmds: web.Cmds<Msg>) {
+    cmds.port("filesTree", "top")
+}
+
+priv fn scroll_preview_to_top(mut cmds: web.Cmds<Msg>) {
+    cmds.port("fileText", "top")
+}
+
+priv fn show_path_end(mut cmds: web.Cmds<Msg>) {
+    cmds.port("path", "end")
+}

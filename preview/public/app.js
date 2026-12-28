@@ -1,31 +1,13 @@
 import {createHost} from './blood-dom.js'
 
-// Thin DOM/worker bridge. Protocol IDs mirror app/ui.blood and Blood Web host opcodes.
-const CLIENT_COMMAND = Object.freeze({
-  TIMEOUT: 2, // web.Cmds.timeout
-  MATCH_MEDIA: 11, // web.Cmds.match_media
-  MODAL_OPEN: 241,
-  MODAL_CLOSE: 242,
-  CONFIRM: 243,
-  IMAGE_SET: 244,
-  IMAGE_CLEAR: 245,
-  UI_ACTION: 246,
-})
-
-const HOST_NOTIFY = Object.freeze({
-  TIMEOUT: 2, // HostEvent.Timeout
-  MEDIA: 7, // HostEvent.Media
-  CONFIRM: 1000,
-  IMAGE_ERROR: 1001,
-  DIALOG_CANCEL: 1002,
-})
+// Built-in Blood Web commands and notifications used by the worker host.
+const CLIENT_COMMAND = Object.freeze({TIMEOUT: 2, MATCH_MEDIA: 11, PORT: 30})
+const HOST_NOTIFY = Object.freeze({TIMEOUT: 2, MEDIA: 7})
 
 const decoder = new TextDecoder()
 const initialMobile = matchMedia('(max-width:680px),(max-height:480px)').matches
 const worker = new Worker(`worker.js?mobile=${initialMobile ? '1' : '0'}`, {type: 'module'})
 const post = (message) => worker.postMessage(message)
-const historyDialog = () => document.getElementById('historyDialog')
-let previewImageUrl = ''
 let resolveFirstPatch
 const firstPatchApplied = new Promise((resolve) => { resolveFirstPatch = resolve })
 
@@ -43,75 +25,72 @@ function replyToMediaQuery(reqId, queryText) {
   query.addEventListener?.('change', reply)
 }
 
-function showHistoryDialog() {
-  const dialog = historyDialog()
-  if (dialog && !dialog.open) dialog.showModal?.()
+function releaseImage(image) {
+  const url = image.getAttribute('src')
+  image.removeAttribute('src')
+  if (url?.startsWith('blob:')) URL.revokeObjectURL(url)
 }
 
-function closeHistoryDialog() {
-  const dialog = historyDialog()
-  if (dialog?.open) dialog.close()
-}
-
-function setPreviewImage(imageBytes) {
-  const image = document.getElementById('preview')
-  if (!image) return
-  if (previewImageUrl) URL.revokeObjectURL(previewImageUrl)
-  const url = URL.createObjectURL(new Blob([imageBytes], {
-    type: image.getAttribute('data-mime') || '',
-  }))
-  previewImageUrl = url
-  image.onerror = () => {
-    if (previewImageUrl === url) {
-      post({type: 'notify', kind: HOST_NOTIFY.IMAGE_ERROR, reqId: 0, payload: ''})
-    }
-  }
-  image.src = url
-}
-
-function clearPreviewImage() {
-  if (previewImageUrl) {
-    URL.revokeObjectURL(previewImageUrl)
-    previewImageUrl = ''
-  }
-  const image = document.getElementById('preview')
-  if (image) {
-    image.onerror = null
-    image.removeAttribute('src')
+function syncModal(dialog) {
+  const visible = dialog.dataset.visible === 'true'
+  if (visible && !dialog.open) {
+    dialog.showModal()
+    const log = dialog.querySelector('#log')
+    if (log) log.scrollTop = 0
+  } else if (!visible && dialog.open) {
+    dialog.close()
   }
 }
 
-function runUiAction(action) {
-  switch (action) {
-    case 'reveal': {
-      const active = document.querySelector('aside [aria-current]')
-      if (!active) return
-      for (let node = active.parentElement; node; node = node.parentElement) {
-        if (node.tagName === 'DETAILS') node.open = true
+window.__bw_hooks = {
+  modal: {
+    mounted(dialog, ctx) {
+      dialog.addEventListener('cancel', event => {
+        event.preventDefault()
+        ctx.push('cancel')
+      })
+      syncModal(dialog)
+    },
+    updated: syncModal,
+  },
+  imagePreview: {
+    mounted(image, ctx) {
+      image.onerror = () => {
+        const url = image.getAttribute('src')
+        if (!url) return
+        releaseImage(image)
+        ctx.push('error', url)
       }
-      active.scrollIntoView({block: 'nearest'})
-      return
+    },
+    onPort(image, url) {
+      releaseImage(image)
+      if (url) image.src = url
+    },
+    destroyed: releaseImage,
+  },
+}
+
+// createHost applies DOM patches. The worker adapter routes Cmds.port
+// to the target element after the patch, as mountWasm does on the main thread.
+function deliverPort(payload) {
+  const message = decoder.decode(payload)
+  const separator = message.indexOf('\n')
+  const element = document.getElementById(message.slice(0, separator))
+  const data = message.slice(separator + 1)
+  const hook = host.activeHooks.get(element)
+  if (hook?.mounted && hook.hook?.onPort) return hook.hook.onPort(element, data, hook.ctx)
+  // A missing or unmounted preview cannot take ownership of the worker's URL.
+  if (data.startsWith('blob:')) return URL.revokeObjectURL(data)
+  if (!element) return
+  if (data === 'top') element.scrollTop = 0
+  if (data === 'end') element.scrollLeft = element.scrollWidth
+  if (data === 'reveal') {
+    const active = element.querySelector('[aria-current]')
+    if (!active) return
+    for (let node = active.parentElement; node && node !== element; node = node.parentElement) {
+      if (node.tagName === 'DETAILS') node.open = true
     }
-    case 'path-end': {
-      const path = document.getElementById('path')
-      if (path) path.scrollLeft = path.scrollWidth
-      return
-    }
-    case 'pre-top': {
-      const pre = document.querySelector('pre')
-      if (pre) pre.scrollTop = 0
-      return
-    }
-    case 'aside-top': {
-      const aside = document.querySelector('aside')
-      if (aside) aside.scrollTop = 0
-      return
-    }
-    case 'log-top': {
-      const log = document.getElementById('log')
-      if (log) log.scrollTop = 0
-      return
-    }
+    active.scrollIntoView({block: 'nearest'})
   }
 }
 
@@ -125,25 +104,8 @@ function handleClientCommand(kind, reqId, payload) {
     case CLIENT_COMMAND.MATCH_MEDIA:
       replyToMediaQuery(reqId, decoder.decode(payload))
       break
-    case CLIENT_COMMAND.MODAL_OPEN:
-      showHistoryDialog()
-      break
-    case CLIENT_COMMAND.MODAL_CLOSE:
-      closeHistoryDialog()
-      break
-    case CLIENT_COMMAND.CONFIRM: {
-      const confirmed = confirm(decoder.decode(payload))
-      post({type: 'notify', kind: HOST_NOTIFY.CONFIRM, reqId: 0, payload: confirmed ? '1' : '0'})
-      break
-    }
-    case CLIENT_COMMAND.IMAGE_SET:
-      setPreviewImage(payload)
-      break
-    case CLIENT_COMMAND.IMAGE_CLEAR:
-      clearPreviewImage()
-      break
-    case CLIENT_COMMAND.UI_ACTION:
-      runUiAction(decoder.decode(payload))
+    case CLIENT_COMMAND.PORT:
+      deliverPort(payload)
       break
   }
 }
@@ -158,10 +120,7 @@ function formatByteCount(bytes) {
 // Git's upload-pack protocol does not report individual files being downloaded, so this
 // shows transfer bytes and, when available, the total/percentage of the pack response.
 function updateDownloadProgress(loaded, total) {
-  const dialog = historyDialog()
-  const statusHidden = document.getElementById('status')?.hidden
-  if (!dialog?.open && statusHidden) return
-  const target = document.getElementById(dialog?.open ? 'notice-progress' : 'status-progress')
+  const target = document.getElementById('status-progress')
   if (!target) return
   let message = ` · ${formatByteCount(loaded)}`
   if (total > 0) {
@@ -171,16 +130,14 @@ function updateDownloadProgress(loaded, total) {
   target.textContent = message
 }
 
-// Progress lives in child spans outside Blood's virtual text nodes, so clearing these
-// before applying a patch keeps the Reconciler's diffs accurate.
+// Clear the host-owned text before Blood applies the next patch.
 function clearTransientProgress() {
-  for (const id of ['status-progress', 'notice-progress']) {
-    const target = document.getElementById(id)
-    if (target) target.textContent = ''
-  }
+  const target = document.getElementById('status-progress')
+  if (target) target.textContent = ''
 }
 
-const host = createHost(document.body, postEvent, document, handleClientCommand)
+const postNotify = (kind, reqId, payload) => post({type: 'notify', kind, reqId, payload})
+const host = createHost(document.body, postEvent, document, handleClientCommand, postNotify)
 
 worker.onmessage = ({data}) => {
   if (data.type === 'http-progress') {
@@ -193,11 +150,5 @@ worker.onmessage = ({data}) => {
   document.documentElement.style.visibility = 'visible'
   resolveFirstPatch()
 }
-
-document.addEventListener('cancel', (event) => {
-  if (event.target?.id !== 'historyDialog') return
-  event.preventDefault()
-  post({type: 'notify', kind: HOST_NOTIFY.DIALOG_CANCEL, reqId: 0, payload: ''})
-}, true)
 
 await firstPatchApplied

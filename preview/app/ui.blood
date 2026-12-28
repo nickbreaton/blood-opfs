@@ -2,41 +2,6 @@
 /// patches to `blood-dom.js`, and keeps all repository, selection and UI state in Blood.
 namespace viewer
 
-// Host commands sent through `web.Cmds` to `public/app.js`:
-//   2 (`CMD_TIMEOUT`)       run a Blood Web timer; replies with notify kind 2
-//   11 (`CMD_MATCH_MEDIA`)  evaluate a media query; replies with notify kind 7
-//   241                     open the native history modal
-//   242                     close the native history modal
-//   243                     ask window.confirm, reply notify kind 250
-//   244                     set the preview blob URL from binary bytes
-//   245                     clear the preview blob URL
-//   246                     run a small scroll/reveal UI action
-//
-// Custom worker notifications use IDs above 255 so web.HostEvent.decode returns
-// HostEvent.Unknown for them; standard notifications keep web's constants:
-//   2 timeout, 7 media query, 1000 confirm result, 1001 image error, 1002 dialog cancel
-
-const CLIENT_CMD_MODAL_OPEN: u8 = 241u8
-const CLIENT_CMD_MODAL_CLOSE: u8 = 242u8
-const CLIENT_CMD_CONFIRM: u8 = 243u8
-const CLIENT_CMD_IMAGE_SET: u8 = 244u8
-const CLIENT_CMD_IMAGE_CLEAR: u8 = 245u8
-const CLIENT_CMD_UI: u8 = 246u8
-
-const HOST_EVENT_CONFIRM: u32 = 1000u32
-const NETWORK_TIMER_REQ: u32 = 2u32
-const HOST_EVENT_IMAGE_ERROR: u32 = 1001u32
-const HOST_EVENT_DIALOG_CANCEL: u32 = 1002u32
-
-const MEDIA_QUERY_REQ: u32 = 1u32
-const TEXT_PREVIEW_LIMIT: u64 = 2097152u64
-const IMAGE_PREVIEW_LIMIT: u64 = 16777216u64
-const MIN_HASH_PREFIX_LENGTH: u64 = 4u64
-const HASH_HEX_LENGTH: u64 = 40u64
-const HIGHLIGHT_TEXT_LIMIT: u64 = 524288u64
-const URL_REQUIREMENT_MESSAGE: str = "Enter a public HTTPS Git URL without credentials or query parameters."
-const BLOOD_REPOSITORY_URL: str = "https://github.com/anomalyco/blood.git"
-
 // User intent emitted by the view and delegated DOM events.
 @derive(Copy, Eq, Show)
 pub enum Msg {
@@ -46,9 +11,11 @@ pub enum Msg {
     SelectRepo
     Files
     Remove
+    ConfirmRemoval
+    CancelRemoval
+    ImageFailed
     OpenFile(u64)
     History
-    Fetch
     CloseHistory
     HashInput
     CheckoutSubmit
@@ -70,16 +37,16 @@ pub struct HighlightToken {
 pub struct Preview {
     pub kind: PreviewKind,
     pub text: str,
-    pub mime: str,
+    pub image_url: str,
     pub tokens: Vec<HighlightToken>,
 }
 
 pub fn Preview.none() -> Preview {
-    Preview { kind: .None, text: "", mime: "", tokens: [] }
+    Preview { kind: .None, text: "", image_url: "", tokens: [] }
 }
 
 pub fn Preview.text(text: str) -> Preview {
-    Preview { kind: .Text, text: text.clone(), mime: "", tokens: [] }
+    Preview { kind: .Text, text: text.clone(), image_url: "", tokens: [] }
 }
 
 /// The viewport media query result; unknown until the host reports it.
@@ -97,14 +64,26 @@ pub enum PendingKind {
     CloneStart
     CloneDownload
     CloneIndex
-    FetchDownload
-    FetchIndex
     WarmHistory
-    Remove
+}
+
+/// A DOM event can request one local operation. The worker consumes it before
+/// returning the patch, separately from the longer-lived clone timer state.
+pub enum RepoAction {
+    None
+    Clone(str)
+    Select(str)
+    Read(str)
+    History
+    Checkout(str)
+    Delete
 }
 
 /// Full SPA state, boxed in the worker by `web.IslandHost`.
 pub struct AppState {
+    pub action: RepoAction = .None,
+    /// Invalidate the memoized tree and preview together when their inputs change.
+    pub content_revision: u64 = 1u64,
     pub repos: Vec<Manifest>,
     pub selection: Selection,
     pub current_id: str,
@@ -112,9 +91,9 @@ pub struct AppState {
     pub checkout_hash: str,
     pub status: str,
     pub notice: str,
-    /// Navigation/form-wide busy state (clone, remove).
+    /// Disable navigation during cloning.
     pub busy: bool,
-    /// History-dialog busy state (fetch, checkout).
+    /// History-dialog busy state during checkout.
     pub working: bool,
     pub history_open: bool,
     /// True on mobile when the tree is showing instead of the preview pane.
@@ -131,13 +110,8 @@ pub struct AppState {
     pub pending_id: str,
     pub pending_name: str,
     pub pending_url: str,
-    pub pending_branch: str,
-    pub pending_depth: u64,
-    pub pending_repo: str,
-    pub pending_pack: Vec<u8>,
-    pub pending_shallow: Vec<str>,
-    pub pending_tip: str,
-    pub pending_remote_branch: str,
+    pub confirming_removal: bool = false,
+    pub download: DownloadedPack,
 }
 
 pub fn AppState.blank() -> AppState {
@@ -163,13 +137,7 @@ pub fn AppState.blank() -> AppState {
         pending_id: "",
         pending_name: "",
         pending_url: "",
-        pending_branch: "",
-        pending_depth: 0u64,
-        pending_repo: "",
-        pending_pack: [],
-        pending_shallow: [],
-        pending_tip: "",
-        pending_remote_branch: "",
+        download: DownloadedPack.empty(),
     }
 }
 
@@ -282,10 +250,10 @@ priv fn highlight_class(tone: syntax.Tone) -> str {
 }
 
 /// Tokenizes text with the lightweight Blood `syntax` lexer, preserving every byte.
-/// Large files and unknown extensions fall back to a single plain text node.
+/// Files above 512 KiB and unknown extensions fall back to a single plain text node.
 priv fn highlight_text(path: str, text: str) -> Vec<HighlightToken> {
     let hint = language_hint(path)
-    if hint.is_empty() || text.len() > HIGHLIGHT_TEXT_LIMIT { return [] }
+    if hint.is_empty() || text.len() > 512u64 * 1024u64 { return [] }
     let lexer = syntax.start(hint)
     let tokens: Vec<HighlightToken> = []
     let lines = text.split("\n")
@@ -366,8 +334,9 @@ priv fn has_nul_byte(bytes: [u8]) -> bool {
     false
 }
 
+/// Accept abbreviated hashes down to four digits or a full 40-digit SHA-1.
 priv fn is_commit_hash_prefix(hash: str) -> bool {
-    if hash.len() < MIN_HASH_PREFIX_LENGTH || hash.len() > HASH_HEX_LENGTH { return false }
+    if hash.len() < 4u64 || hash.len() > 40u64 { return false }
     for i in 0..hash.len() {
         let b = hash.byte(i)
         let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
@@ -377,7 +346,7 @@ priv fn is_commit_hash_prefix(hash: str) -> bool {
 }
 
 priv fn history_summary(sha: str, count: u64) -> str {
-    "Current ${prefix_text(sha, 8u64)} · $count recent commits. Fetch to update and load more."
+    "Current ${prefix_text(sha, 8u64)} · $count recent commits."
 }
 
 priv struct RepoUrl {
@@ -393,6 +362,7 @@ priv fn invalid_repo_url(message: str) -> RepoUrl {
 
 /// Validates and normalizes a public HTTPS clone URL. GitHub shorthand URLs get `.git`.
 priv fn parse_repo_url(input: str) -> RepoUrl {
+    let url_requirement = "Enter a public HTTPS Git URL without credentials or query parameters."
     let parsed = std.url.parse(input.trim()) catch {
         std.Malformed { .. } => return invalid_repo_url("Invalid URL"),
     }
@@ -401,13 +371,13 @@ priv fn parse_repo_url(input: str) -> RepoUrl {
         || parsed.query.is_some()
         || parsed.fragment.is_some()
         || parsed.path == "/" {
-        return invalid_repo_url(URL_REQUIREMENT_MESSAGE)
+        return invalid_repo_url(url_requirement)
     }
     let trimmed = parsed.path.clone()
     while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
         trimmed = trimmed[0..trimmed.len() - 1u64].clone()
     }
-    if trimmed.is_empty() { return invalid_repo_url(URL_REQUIREMENT_MESSAGE) }
+    if trimmed.is_empty() { return invalid_repo_url(url_requirement) }
     if parsed.host == "github.com" && !trimmed.ends_with(".git") {
         trimmed = "${trimmed}.git"
     }
@@ -442,28 +412,37 @@ priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds
         id = "r${state.next_id}"
         state.next_id += 1u64
         let candidate = id.clone()
-        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => {
+                state.status = "Could not check local storage."
+                return
+            }
+        }
         if !repo_id_exists(state, id) && !exists { break }
     }
     state.pending_kind = .CloneStart
     state.pending_id = id
     state.pending_name = parsed.name.clone()
     state.pending_url = parsed.url.clone()
-    state.pending_branch = ""
-    state.pending_depth = 10u64
     state.busy = true
     state.status = "Cloning…"
-    cmds.timeout(NETWORK_TIMER_REQ, 0u32)
+    schedule_work(mut cmds)
 }
 
+// Cap the amount of data sent to the browser for a single file.
+const TEXT_LIMIT_MIB: u64 = 2u64
+const IMAGE_LIMIT_MIB: u64 = 16u64
+const BYTES_PER_MIB: u64 = 1024u64 * 1024u64
+
 /// Loads one file through Git, updates the saved selection, and prepares its preview.
-priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
     let repo_idx = match current_index(state) {
         .Some(i) => i,
         .None => return,
     }
     let id = state.repos[repo_idx].id.clone()
-    let bytes = match run_git_request(id, "read", path, []) {
+    let bytes = match read_file(id, path) {
         .Ok(value) => value,
         .Err(message) => {
             state.status = message
@@ -481,22 +460,27 @@ priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs
     state.active_path = path.clone()
     state.marked_path = path.clone()
     state.preview_size = size
-    cmds.push_host_str(CLIENT_CMD_IMAGE_CLEAR, 0u32, "")
-    cmds.push_host_str(CLIENT_CMD_UI, 0u32, "pre-top")
-    cmds.push_host_str(CLIENT_CMD_UI, 0u32, "path-end")
-    cmds.push_host_str(CLIENT_CMD_UI, 0u32, "reveal")
+    clear_preview_image(mut cmds)
+    scroll_preview_to_top(mut cmds)
+    show_path_end(mut cmds)
+    reveal_selected_file(mut cmds)
     let mime = image_mime(path)
     if mime is .Some(kind) {
-        if size > IMAGE_PREVIEW_LIMIT {
-            state.preview = Preview.text("Preview limited to 16 MiB.")
+        if size > IMAGE_LIMIT_MIB * BYTES_PER_MIB {
+            state.preview = Preview.text("Preview limited to $IMAGE_LIMIT_MIB MiB.")
             return
         }
-        state.preview = Preview { kind: .Image, text: "", mime: kind.clone(), tokens: [] }
-        cmds.push_host_bin(CLIENT_CMD_IMAGE_SET, 0u32, bytes)
+        let url = image_url(bytes.view_of(), kind)
+        if url.is_empty() {
+            state.preview = Preview.text("Could not display image.")
+            return
+        }
+        state.preview = Preview { kind: .Image, text: "", image_url: url.clone(), tokens: [] }
+        cmds.port("preview", url)
         return
     }
-    if size > TEXT_PREVIEW_LIMIT {
-        state.preview = Preview.text("Preview limited to 2 MiB.")
+    if size > TEXT_LIMIT_MIB * BYTES_PER_MIB {
+        state.preview = Preview.text("Preview limited to $TEXT_LIMIT_MIB MiB.")
         return
     }
     if has_nul_byte(bytes.view_of()) {
@@ -507,13 +491,14 @@ priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs
     state.preview = Preview {
         kind: .Text,
         text: plain,
-        mime: "",
+        image_url: "",
         tokens: highlight_text(path, plain),
     }
 }
 
 /// Switches the workspace to one repository and restores its saved/default file.
-priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
     let found_idx = match find_repo_index(state, id) {
         .Some(i) => i,
         .None => return,
@@ -525,8 +510,8 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
     state.marked_path = ""
     state.preview = Preview.none()
     state.preview_size = 0u64
-    cmds.push_host_str(CLIENT_CMD_IMAGE_CLEAR, 0u32, "")
-    cmds.push_host_str(CLIENT_CMD_UI, 0u32, "aside-top")
+    clear_preview_image(mut cmds)
+    scroll_tree_to_top(mut cmds)
     let saved = saved_path_for(state, id)
     let files = state.repos[found_idx].files.clone()
     let has_saved = !saved.is_empty() && contains_file(files, saved)
@@ -534,7 +519,7 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
     if state.mobile == .Mobile {
         if has_saved {
             state.marked_path = saved.clone()
-            cmds.push_host_str(CLIENT_CMD_UI, 0u32, "reveal")
+            reveal_selected_file(mut cmds)
         }
         return
     }
@@ -571,11 +556,7 @@ priv fn warm_history(mut state: AppState) needs { std.sys.Fs } {
     }
     if !state.repos[repo_idx].commits.is_empty() { return }
     let id = state.repos[repo_idx].id.clone()
-    let bytes = match run_git_request(id, "history", "", []) {
-        .Ok(value) => value,
-        .Err(message) => return,
-    }
-    let snapshot = match decode_snapshot(bytes) {
+    let snapshot = match history(id) {
         .Ok(value) => value,
         .Err(message) => return,
     }
@@ -584,22 +565,15 @@ priv fn warm_history(mut state: AppState) needs { std.sys.Fs } {
     let _ = save_repo_config(state.repos[repo_idx], saved_path_for(state, id), current)
 }
 
-/// Refreshes the checked-out tree and recent commits, then opens the history dialog.
-priv fn open_history(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+/// Use the cached history when available.
+priv fn open_history(mut state: AppState) needs { std.sys.Fs } {
     let repo_idx = match current_index(state) {
         .Some(i) => i,
         .None => return,
     }
     let id = state.repos[repo_idx].id.clone()
     if state.repos[repo_idx].commits.is_empty() {
-        let bytes = match run_git_request(id, "history", "", []) {
-            .Ok(value) => value,
-            .Err(message) => {
-                state.status = message
-                return
-            }
-        }
-        let snapshot = match decode_snapshot(bytes) {
+        let snapshot = match history(id) {
             .Ok(value) => value,
             .Err(message) => {
                 state.status = message
@@ -614,11 +588,9 @@ priv fn open_history(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.s
     state.history_open = true
     state.checkout_hash = ""
     state.working = false
-    cmds.push_host_str(CLIENT_CMD_MODAL_OPEN, 0u32, "")
-    cmds.push_host_str(CLIENT_CMD_UI, 0u32, "log-top")
 }
 
-priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
     if state.working { return }
     state.working = true
     state.notice = "Checking out…"
@@ -630,15 +602,7 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
         }
     }
     let id = state.repos[repo_idx].id.clone()
-    let bytes = match run_git_request(id, "checkout", hash, []) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.working = false
-            state.notice = message
-            return
-        }
-    }
-    let result = match decode_snapshot(bytes) {
+    let result = match checkout(id, hash) {
         .Ok(value) => value,
         .Err(message) => {
             state.working = false
@@ -652,13 +616,13 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
     state.working = false
     state.history_open = false
     state.notice = ""
-    cmds.push_host_str(CLIENT_CMD_MODAL_CLOSE, 0u32, "")
     show_repo(mut state, id, mut cmds)
 }
 
 /// Removes the pending repository directory and falls back to the next saved repo.
-priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
-    let id = state.pending_repo.clone()
+priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    state.content_revision += 1u64
+    let id = state.current_id.clone()
     if id.is_empty() { return }
     let _ = remove_tree_best_effort(id)
     let _ = state.selection.paths.remove(id)
@@ -672,7 +636,7 @@ priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs 
     state.marked_path = ""
     state.preview = Preview.none()
     state.preview_size = 0u64
-    cmds.push_host_str(CLIENT_CMD_IMAGE_CLEAR, 0u32, "")
+    clear_preview_image(mut cmds)
     state.status = ""
     if state.repos.len() > 0u64 {
         let next_id = state.repos[0].id.clone()
@@ -691,6 +655,9 @@ priv fn insert_repo_first(mut repos: Vec<Manifest>, move created: Manifest) -> b
     }
 }
 
+/// Number of history levels requested from the default branch at clone time.
+const CLONE_DEPTH: u64 = 10u64
+
 /// Downloads the pending clone, then hands off to `clone_index` on the next tick.
 ///
 /// Git Smart HTTP returns one compressed pack of Git objects; it has no per-file progress
@@ -698,16 +665,12 @@ priv fn insert_repo_first(mut repos: Vec<Manifest>, move created: Manifest) -> b
 /// this JSPI call is suspended, and the UI shows those bytes until "Indexing objects…".
 priv fn clone_download(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Http } {
     let url = state.pending_url.clone()
-    let depth = state.pending_depth
-    match download_remote_pack(url, "", depth) {
+    match download_remote_pack(url, CLONE_DEPTH) {
         .Ok(downloaded) => {
-            state.pending_pack = downloaded.pack
-            state.pending_shallow = downloaded.shallow
-            state.pending_tip = downloaded.tip
-            state.pending_remote_branch = downloaded.branch
+            state.download = downloaded
             state.status = "Indexing objects…"
             state.pending_kind = .CloneIndex
-            cmds.timeout(NETWORK_TIMER_REQ, 0u32)
+            schedule_work(mut cmds)
         }
         .Err(message) => {
             state.pending_kind = .None
@@ -720,49 +683,33 @@ priv fn clone_download(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Htt
 /// Indexes the downloaded pack and finishes the clone. This phase is local Blood work;
 /// because upload-pack does not describe individual files while streaming, the stage
 /// indicator is intentionally just "Indexing objects…" rather than a file count.
-priv fn clone_index(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn clone_index(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
     let id = state.pending_id.clone()
     let name = state.pending_name.clone()
     let url = state.pending_url.clone()
-    let depth = state.pending_depth
-    let branch = state.pending_remote_branch.clone()
     state.pending_kind = .None
-    let bytes = match import_pack(id, state.pending_tip.clone(), branch.clone(), state.pending_pack.view_of(), state.pending_shallow.clone()) {
+    let outcome = finish_clone(id, state.download)
+    state.download = DownloadedPack.empty()
+    let result = match outcome {
         .Ok(value) => value,
         .Err(message) => {
-            state.pending_pack = []
-            state.pending_shallow = []
             let _ = remove_tree_best_effort(id)
             state.busy = false
             state.status = message
             return
         }
     }
-    let result = match decode_snapshot(bytes) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.pending_pack = []
-            state.pending_shallow = []
-            let _ = remove_tree_best_effort(id)
-            state.busy = false
-            state.status = message
-            return
-        }
-    }
-    state.pending_pack = []
-    state.pending_shallow = []
     let created = Manifest {
         name: name,
         id: id.clone(),
         url: url,
-        branch: branch,
-        depth: depth,
-        sha: "",
-        tip: "",
-        files: [],
-        commits: [],
+        branch: result.branch,
+        depth: CLONE_DEPTH,
+        sha: result.sha,
+        tip: result.tip,
+        files: result.files,
+        commits: result.commits,
     }
-    apply_snapshot(mut created, result)
     let _ = insert_repo_first(mut state.repos, move created)
     state.url = ""
     state.busy = false
@@ -770,75 +717,12 @@ priv fn clone_index(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sy
     show_repo(mut state, id, mut cmds)
 }
 
-priv fn fetch_download(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Http } {
-    let url = state.pending_url.clone()
-    let branch = state.pending_branch.clone()
-    let depth = state.pending_depth
-    match download_remote_pack(url, branch, depth) {
-        .Ok(downloaded) => {
-            state.pending_pack = downloaded.pack
-            state.pending_shallow = downloaded.shallow
-            state.pending_tip = downloaded.tip
-            state.pending_remote_branch = downloaded.branch
-            state.notice = "Indexing objects…"
-            state.pending_kind = .FetchIndex
-            cmds.timeout(NETWORK_TIMER_REQ, 0u32)
-        }
-        .Err(message) => {
-            state.pending_kind = .None
-            state.working = false
-            state.notice = message
-        }
-    }
-}
-
-priv fn fetch_index(mut state: AppState) needs { std.sys.Fs } {
-    let id = state.pending_repo.clone()
-    let depth = state.pending_depth
-    let branch = state.pending_remote_branch.clone()
-    state.pending_kind = .None
-    let bytes = match import_pack(id, state.pending_tip.clone(), branch.clone(), state.pending_pack.view_of(), state.pending_shallow.clone()) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.pending_pack = []
-            state.pending_shallow = []
-            state.working = false
-            state.notice = message
-            return
-        }
-    }
-    let result = match decode_snapshot(bytes) {
-        .Ok(value) => value,
-        .Err(message) => {
-            state.pending_pack = []
-            state.pending_shallow = []
-            state.working = false
-            state.notice = message
-            return
-        }
-    }
-    state.pending_pack = []
-    state.pending_shallow = []
-    match find_repo_index(state, id) {
-        .Some(found_idx) => {
-            state.repos[found_idx].branch = branch
-            state.repos[found_idx].depth = depth
-            apply_snapshot(mut state.repos[found_idx], result)
-            let current = selected_repo_id(state) == id
-            let _ = save_repo_config(state.repos[found_idx], saved_path_for(state, id), current)
-            state.notice = history_summary(state.repos[found_idx].sha.clone(), state.repos[found_idx].commits.len())
-        }
-        .None => (),
-    }
-    state.working = false
-}
-
 // ---------------------------------------------------------------------------
 // Pure update: DOM events -> state + host commands
 // ---------------------------------------------------------------------------
 
 /// Initializes state from OPFS manifests and asks the host for the mobile media query.
-pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
     let workspace = load_workspace()
     state.repos = workspace.repos
     state.selection = workspace.selection
@@ -855,15 +739,17 @@ pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.
         let current_idx = current_index(state) ?? 0u64
         if current_idx < state.repos.len() && state.repos[current_idx].commits.is_empty() {
             state.pending_kind = .WarmHistory
-            cmds.timeout(NETWORK_TIMER_REQ, 0u32)
+            schedule_work(mut cmds)
         }
     } else {
         state.selection.current = .None
     }
-    cmds.match_media(MEDIA_QUERY_REQ, "(max-width:680px),(max-height:480px)")
+    cmds.match_media(LAYOUT_QUERY_ID, "(max-width:680px),(max-height:480px)")
 }
 
-pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: web.Cmds<Msg>) -> bool needs { std.sys.Fs } {
+/// UI-only changes render immediately. Repository actions defer rendering
+/// until the worker has applied the operation with its filesystem provider.
+pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match message {
         .UrlInput => {
             state.url = event.value.clone()
@@ -871,37 +757,45 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
         }
         .Clone => {
             if state.busy { return false }
-            start_clone(mut state, state.url.clone(), mut cmds)
-            true
+            state.action = .Clone(state.url.clone())
+            false
         }
         .CloneBlood => {
             if state.busy { return false }
-            state.url = BLOOD_REPOSITORY_URL.clone()
-            start_clone(mut state, BLOOD_REPOSITORY_URL, mut cmds)
-            true
+            state.url = "https://github.com/anomalyco/blood.git"
+            state.action = .Clone(state.url.clone())
+            false
         }
         .SelectRepo => {
             if state.busy { return false }
-            let id = event.value.clone()
-            show_repo(mut state, id, mut cmds)
-            true
+            state.action = .Select(event.value.clone())
+            false
         }
         .Files => {
             state.browse = true
-            cmds.push_host_str(CLIENT_CMD_UI, 0u32, "aside-top")
+            scroll_tree_to_top(mut cmds)
             true
         }
         .Remove => {
             if state.busy || state.current_id.is_empty() { return false }
-            let repo_idx = match current_index(state) {
-                .Some(i) => i,
-                .None => return false,
-            }
-            state.pending_repo = state.current_id.clone()
-            state.pending_kind = .Remove
-            state.busy = true
-            let prompt_text = "Remove the local copy of ${state.repos[repo_idx].name}?"
-            cmds.push_host_str(CLIENT_CMD_CONFIRM, 0u32, prompt_text)
+            state.confirming_removal = true
+            true
+        }
+        .CancelRemoval => {
+            state.confirming_removal = false
+            true
+        }
+        .ConfirmRemoval => {
+            if !state.confirming_removal { return false }
+            state.confirming_removal = false
+            state.action = .Delete
+            false
+        }
+        .ImageFailed => {
+            if state.preview.kind != .Image { return false }
+            state.content_revision += 1u64
+            state.preview = Preview.text("Could not display image.")
+            clear_preview_image(mut cmds)
             true
         }
         .OpenFile(index) => {
@@ -912,40 +806,17 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             }
             if index >= state.repos[repo_idx].files.len() { return false }
             let path = state.repos[repo_idx].files[index].clone()
-            show_file(mut state, path, mut cmds)
-            true
+            state.action = .Read(path)
+            false
         }
         .History => {
             if state.busy || state.working { return false }
-            open_history(mut state, mut cmds)
-            true
-        }
-        .Fetch => {
-            if state.busy || state.working { return false }
-            let repo_idx = match current_index(state) {
-                .Some(i) => i,
-                .None => return false,
-            }
-            let url = state.repos[repo_idx].url.clone()
-            if url.is_empty() {
-                state.notice = "This repository has no remote URL."
-                return true
-            }
-            state.pending_kind = .FetchDownload
-            state.pending_repo = state.repos[repo_idx].id.clone()
-            state.pending_url = url
-            state.pending_branch = state.repos[repo_idx].branch.clone()
-            let depth = if state.repos[repo_idx].depth == 0u64 { 1u64 } else { state.repos[repo_idx].depth }
-            state.pending_depth = depth + 50u64
-            state.working = true
-            state.notice = "Fetching objects…"
-            cmds.timeout(NETWORK_TIMER_REQ, 0u32)
-            true
+            state.action = .History
+            false
         }
         .CloseHistory => {
             if state.working { return false }
             state.history_open = false
-            cmds.push_host_str(CLIENT_CMD_MODAL_CLOSE, 0u32, "")
             true
         }
         .HashInput => {
@@ -959,8 +830,8 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
                 state.notice = "Enter 4–40 hexadecimal characters."
                 return true
             }
-            checkout_revision(mut state, hash, mut cmds)
-            true
+            state.action = .Checkout(hash)
+            false
         }
         .CheckoutCommit(index) => {
             if state.busy || state.working { return false }
@@ -970,44 +841,43 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             }
             if index >= state.repos[repo_idx].commits.len() { return false }
             let oid = state.repos[repo_idx].commits[index].oid.clone()
-            checkout_revision(mut state, oid, mut cmds)
-            true
+            state.action = .Checkout(oid)
+            false
         }
     }
 }
 
-/// Applies host replies (timers, media queries, image errors, dialog cancel, confirm).
-pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool needs { std.sys.Fs, Http } {
+priv fn run_action(mut state: AppState, move action: RepoAction, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+    match action {
+        .None => (),
+        .Clone(url) => start_clone(mut state, url, mut cmds),
+        .Select(id) => show_repo(mut state, id, mut cmds),
+        .Read(path) => show_file(mut state, path, mut cmds),
+        .Delete => delete_current_repo(mut state, mut cmds),
+        .History => open_history(mut state),
+        .Checkout(revision) => checkout_revision(mut state, revision, mut cmds),
+    }
+}
+
+/// Applies host replies (timers, media queries and hook events).
+pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http } {
     match event {
-        .Unknown(id, _, payload) if id == HOST_EVENT_CONFIRM => {
-            if state.pending_kind != .Remove { return false }
-            if payload == "1" { delete_current_repo(mut state, mut cmds) }
-            state.busy = false
-            state.pending_kind = .None
-            true
-        }
-        .Unknown(id, _, _) if id == HOST_EVENT_IMAGE_ERROR => {
-            if state.preview.kind == .Image {
-                state.preview = Preview.text("Could not display image.")
-                cmds.push_host_str(CLIENT_CMD_IMAGE_CLEAR, 0u32, "")
-                return true
+        .Port(port) => {
+            if port.id == "historyDialog" && port.event == "cancel" {
+                cmds.send(Msg.CloseHistory)
+            } else if port.id == "removeDialog" && port.event == "cancel" {
+                cmds.send(Msg.CancelRemoval)
+            } else if port.id == "preview" && port.event == "error" && port.data == state.preview.image_url {
+                cmds.send(Msg.ImageFailed)
             }
             false
         }
-        .Unknown(id, _, _) if id == HOST_EVENT_DIALOG_CANCEL => {
-            if !state.working && state.history_open {
-                state.history_open = false
-                cmds.push_host_str(CLIENT_CMD_MODAL_CLOSE, 0u32, "")
-                return true
-            }
-            false
-        }
-        .Timeout(id) if id == NETWORK_TIMER_REQ => {
+        .Timeout(id) if id == WORK_TIMER_ID => {
             match state.pending_kind {
                 .CloneStart => {
                     state.status = "Fetching objects…"
                     state.pending_kind = .CloneDownload
-                    cmds.timeout(NETWORK_TIMER_REQ, 0u32)
+                    schedule_work(mut cmds)
                     true
                 }
                 .CloneDownload => {
@@ -1018,14 +888,6 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
                     clone_index(mut state, mut cmds)
                     true
                 }
-                .FetchDownload => {
-                    fetch_download(mut state, mut cmds)
-                    true
-                }
-                .FetchIndex => {
-                    fetch_index(mut state)
-                    true
-                }
                 .WarmHistory => {
                     state.pending_kind = .None
                     warm_history(mut state)
@@ -1034,7 +896,8 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
                 _ => false,
             }
         }
-        .Media(id, matches) if id == MEDIA_QUERY_REQ => {
+        .Media(id, matches) if id == LAYOUT_QUERY_ID => {
+            state.content_revision += 1u64
             state.mobile = if matches { .Mobile } else { .Desktop }
             if !state.current_id.is_empty() && state.active_path.is_empty() && state.marked_path.is_empty() && state.preview.kind == .None {
                 let current = state.current_id.clone()
@@ -1211,6 +1074,7 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
 
 priv fn draw_file_sidebar(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
     let _ = view.open("aside")
+    view.id("filesTree")
     view.aria_label("Files")
     if has_repo && state.mobile != .Unknown {
         if repo.files.len() == 0u64 {
@@ -1237,6 +1101,7 @@ priv fn draw_preview_pane(state: AppState, path_label: str, size_label: str, mut
     view.close()
     view.close()
     let _ = view.open("pre")
+    view.id("fileText")
     view.attr("tabindex", "0")
     view.bool_attr("hidden", state.preview.kind == .Image)
     if state.preview.kind == .Text {
@@ -1264,8 +1129,8 @@ priv fn draw_preview_pane(state: AppState, path_label: str, size_label: str, mut
     view.bool_attr("hidden", state.preview.kind != .Image)
     let _ = view.open("img")
     view.id("preview")
+    view.hook("imagePreview")
     view.attr("alt", state.active_path.clone())
-    view.attr("data-mime", state.preview.mime.clone())
     view.close()
     view.close()
     view.close()
@@ -1285,14 +1150,19 @@ priv fn draw_workspace(state: AppState, has_repo: bool, repo: Manifest, mut view
     draw_workspace_nav(state, has_repo, repo, mut view)
     let _ = view.open("main")
     view.class(if state.browse { "browse" } else { "" })
-    draw_file_sidebar(state, has_repo, repo, mut view)
-    draw_preview_pane(state, path_label, size_label, mut view)
+    view.memo(1u64, state.content_revision) { subtree =>
+        draw_file_sidebar(state, has_repo, repo, mut subtree)
+    }
+    view.memo(2u64, state.content_revision) { subtree =>
+        draw_preview_pane(state, path_label, size_label, mut subtree)
+    }
     view.close()
     view.close()
 }
 
 priv fn draw_commit_row(mut view: web.View<Msg>, commit: Revision, index: u64, repo: Manifest) {
     let _ = view.open("button")
+    view.key(commit.oid.clone())
     view.title_attr(commit.oid.clone())
     view.attr("data-oid", commit.oid.clone())
     if commit.oid == repo.sha { view.attr("aria-current", "true") }
@@ -1335,20 +1205,36 @@ priv fn draw_empty_state(state: AppState, visible: bool, mut view: web.View<Msg>
     view.close()
 }
 
+priv fn draw_remove_dialog(state: AppState, repo: Manifest, mut view: web.View<Msg>) {
+    let _ = view.open("dialog")
+    view.id("removeDialog")
+    view.hook("modal")
+    view.attr("data-visible", if state.confirming_removal { "true" } else { "false" })
+    view.aria_label("Remove repository")
+    let _ = view.open("p")
+    view.text("Remove the local copy of ${repo.name}?")
+    view.close()
+    let _ = view.open("button")
+    view.on_click(Msg.CancelRemoval)
+    view.text("Cancel")
+    view.close()
+    let _ = view.open("button")
+    view.on_click(Msg.ConfirmRemoval)
+    view.text("Remove local copy")
+    view.close()
+    view.close()
+}
+
 priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
     let _ = view.open("dialog")
     view.id("historyDialog")
+    view.hook("modal")
+    view.attr("data-visible", if state.history_open { "true" } else { "false" })
     view.aria_label("Commits")
     let _ = view.open("div")
     view.id("historyHead")
     let _ = view.open("strong")
     view.text(if has_repo && !repo.branch.is_empty() { repo.branch.clone() } else { "Commits" })
-    view.close()
-    let _ = view.open("button")
-    view.id("fetch")
-    view.bool_attr("disabled", state.working || state.busy)
-    view.on_click(Msg.Fetch)
-    view.text("Fetch")
     view.close()
     let _ = view.open("button")
     view.id("close")
@@ -1379,13 +1265,7 @@ priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut
     let _ = view.open("div")
     view.id("notice")
     view.role("status")
-    let _ = view.open("span")
-    view.id("notice-text")
     view.text(state.notice.clone())
-    view.close()
-    let _ = view.open("span")
-    view.id("notice-progress")
-    view.close()
     view.close()
     let _ = view.open("div")
     view.id("log")
@@ -1409,6 +1289,7 @@ pub fn draw(state: AppState, mut view: web.View<Msg>) {
     draw_status(state, mut view)
     draw_empty_state(state, !has_repo, mut view)
     draw_workspace(state, has_repo, repo, mut view)
+    draw_remove_dialog(state, repo, mut view)
     draw_history_dialog(state, has_repo, repo, mut view)
 }
 
@@ -1441,16 +1322,9 @@ pub fn bw_close(handle: u64) -> u32 {
     if std.hot.try_box_drop<web.IslandHost<AppState, Msg>>(handle) { 1u32 } else { 0u32 }
 }
 
-priv fn settle(mut island: web.IslandHost<AppState, Msg>, dirty: bool, mut out: [u8]) -> u32 {
-    if !dirty { return island.emit_cmds_only(mut out) }
-    let next = island.begin_view()
-    draw(island.state, mut next)
-    island.commit(move next, mut out)
-}
-
 @export("bw_mount")
 pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
-    provide { Store } {
+    provide { Store, Images } {
         let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
         island.cmds.clear()
         initialize(mut island.state, mut island.cmds)
@@ -1462,55 +1336,34 @@ pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
     }
 }
 
-/// Resolves a delegated DOM event slot to its `Msg`, runs it, and drains any
-/// follow-up messages queued by the reducer.
-///
-/// This mirrors `web.IslandHost.dispatch`/`settle`, but cannot call them directly because
-/// `on` needs `std.sys.Fs` and Blood `fn` callbacks capture no ambient services.
-priv fn handle_event(mut island: web.IslandHost<AppState, Msg>, slot: u32, payload: str, mut out: [u8]) -> u32 needs { std.sys.Fs } {
-    let binding = match island.binding_at(slot) {
-        .Some(value) => value,
-        .None => return 0u32,
-    }
-    let (message, kind) = binding
-    island.cmds.clear()
-    let dirty = on(mut island.state, message, web.Event.text(kind, payload), mut island.cmds)
-    let redraw = dirty
-    let event = web.Event.empty()
-    let queued_idx: u64 = 0u64
-    while queued_idx < island.cmds.queued.len() && queued_idx < 64u64 {
-        let next = island.cmds.queued[queued_idx]
-        if on(mut island.state, next, event, mut island.cmds) { redraw = true }
-        queued_idx += 1u64
-    }
-    island.cmds.queued.clear()
-    settle(mut island, redraw, mut out)
-}
-
+/// An action-producing reducer emits no commands or DOM changes. Replace its
+/// empty batch with the completed operation's patch in this same worker call.
 @export("bw_event")
 pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
-    provide { Store } {
-        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-        let val = std.text.from_utf8_lossy(payload)
-        let n = handle_event(mut island, slot, val, mut out)
-        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-        n
+    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
+    let n = island.dispatch(slot, std.text.from_utf8_lossy(payload), on, draw, mut out)
+    let action = std.mem.replace(mut island.state.action, RepoAction.None)
+    match action {
+        .None => (),
+        work => {
+            provide { Store, Images } {
+                run_action(mut island.state, move work, mut island.cmds)
+            }
+            n = island.settle(true, on, draw, mut out)
+        }
     }
-}
-
-priv fn handle_notify(mut island: web.IslandHost<AppState, Msg>, event: web.HostEvent, mut out: [u8]) -> u32 needs { std.sys.Fs, Http } {
-    island.cmds.clear()
-    let dirty = notify(mut island.state, event, mut island.cmds)
-    island.cmds.queued.clear()
-    settle(mut island, dirty, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
+    n
 }
 
 @export("bw_notify")
 pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
-    provide { Store, Http } {
+    provide { Store, Images, Http } {
         let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
         let event = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
-        let n = handle_notify(mut island, event, mut out)
+        island.cmds.clear()
+        let dirty = notify(mut island.state, event, mut island.cmds)
+        let n = island.settle(dirty, on, draw, mut out)
         let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
         n
     }

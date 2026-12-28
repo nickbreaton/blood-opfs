@@ -1,7 +1,7 @@
 // Dedicated worker host for the Blood Web SPA.
 // The WASM app owns all UI, state, filesystem, HTTP, and Git logic. This file only:
 //   1. loads the embedded OPFS runtime from app.wasm,
-//   2. supplies the thin JSPI fetch bridge for app/http.blood,
+//   2. provides fetch and image Blob URLs,
 //   3. invokes the bw_* exports and forwards BWOP patch frames to the page.
 
 const decoder = new TextDecoder()
@@ -18,6 +18,7 @@ const opfsRuntimePromise = wasmModulePromise.then(async (module) => {
       opfs_request: () => 0n,
       opfs_take() {},
       opfs_meta: () => 0n,
+      viewer_image_url: () => 0n,
       viewer_http: () => 0n,
       viewer_http_len: () => 0n,
       viewer_http_take() {},
@@ -87,9 +88,26 @@ async function readResponseBody(response) {
   return body
 }
 
+// Blob snapshots the borrowed WASM bytes synchronously. Once delivered,
+// the image hook owns the URL and revokes it when the preview changes.
+function createImageUrl(bytesPtr, bytesLen, mimePtr, mimeLen, outPtr, outLen) {
+  let url
+  try {
+    const type = decoder.decode(wasmMemory(mimePtr, mimeLen))
+    url = URL.createObjectURL(new Blob([wasmMemory(bytesPtr, bytesLen)], {type}))
+    const {read, written} = encoder.encodeInto(url, wasmMemory(outPtr, outLen))
+    if (read === url.length) return BigInt(written)
+  } catch {
+    // Return zero so Blood can display a preview error.
+  }
+  if (url) URL.revokeObjectURL(url)
+  return 0n
+}
+
 // Thin fetch bridge for app/http.blood. URL validation, Smart HTTP framing, branch
 // selection, shallow parsing, and pack extraction all live in Blood.
 const hostImports = {
+  viewer_image_url: createImageUrl,
   viewer_http: new WebAssembly.Suspending(async (
     methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen,
   ) => {

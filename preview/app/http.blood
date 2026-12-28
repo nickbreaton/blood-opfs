@@ -6,7 +6,6 @@ namespace viewer
 const CORS_PROXY_PREFIX: str = "https://cors.isomorphic-git.org/"
 const MAX_DOWNLOAD_BYTES: u64 = 100663296u64
 const SHA1_HEX_LENGTH: u64 = 40u64
-const REF_LINE_PREFIX_LENGTH: u64 = 44u64
 
 priv shareable extern service Http {
     fn request(method: [u8], url: [u8], headers: [u8], body: [u8]) -> i64 = "view_http_request"
@@ -20,6 +19,10 @@ pub struct DownloadedPack {
     pub tip: str,
     pub branch: str,
     pub shallow: Vec<str>,
+}
+
+pub fn DownloadedPack.empty() -> DownloadedPack {
+    DownloadedPack { pack: [], tip: "", branch: "", shallow: [] }
 }
 
 priv struct HttpReply {
@@ -56,7 +59,7 @@ priv fn http_call(method: str, url: str, headers: str, body: Vec<u8>) -> std.Res
     let data = bytes.into_vec()
     if status < 0i64 {
         let message = std.text.from_utf8_lossy(data.view_of())
-        if message.is_empty() { return .Err("Fetch failed.") }
+        if message.is_empty() { return .Err("Download failed.") }
         return .Err(message)
     }
     .Ok(HttpReply { status: status, body: data })
@@ -66,16 +69,11 @@ priv fn http_call(method: str, url: str, headers: str, body: Vec<u8>) -> std.Res
 // pkt-line and ref advertisement helpers
 // ---------------------------------------------------------------------------
 
-priv fn is_hex_byte(byte: u8) -> bool {
-    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
-}
-
-priv fn is_hex_text(text: str) -> bool {
-    if text.len() == 0u64 { return false }
-    for i in 0..text.len() {
-        if !is_hex_byte(text.byte(i)) { return false }
+priv fn valid_oid(text: str) -> bool {
+    match git.Oid.try_from_hex(std.bytes.of_str(text).view_of()) {
+        .Some(_) => true,
+        .None => false,
     }
-    true
 }
 
 priv fn find_text(text: str, needle: str) -> Option<u64> {
@@ -113,51 +111,29 @@ priv fn packet_length(bytes: [u8], at: u64) -> i32 {
     length
 }
 
-/// Reads the advertised HEAD, resolves the branch name from the symref capability when
-/// none was requested, and finds that branch's tip OID.
-priv fn parse_ref_advertisement(refs: str, requested_branch: str) -> std.Result<RefAdvertisement, str> {
+priv fn parse_ref_advertisement(refs: str) -> std.Result<RefAdvertisement, str> {
     let head_pos = find_text(refs, " HEAD\x00") ?? return .Err("Expected a public SHA-1 repository with a default branch.")
     if head_pos < SHA1_HEX_LENGTH { return .Err("Expected a public SHA-1 repository with a default branch.") }
     let head = refs[head_pos - SHA1_HEX_LENGTH..head_pos].clone()
-    if !is_hex_text(head) { return .Err("Expected a public SHA-1 repository with a default branch.") }
+    if !valid_oid(head) { return .Err("Expected a public SHA-1 repository with a default branch.") }
 
-    let branch = requested_branch.clone()
-    if branch.is_empty() {
-        let marker = "symref=HEAD:refs/heads/"
-        match find_text(refs, marker) {
-            .Some(at) => {
-                let start = at + marker.len()
-                let end = start
-                while end < refs.len() {
-                    let byte = refs.byte(end)
-                    if byte == ' ' || byte == '\n' || byte == '\r' || byte == '\x00' || byte == '\t' { break }
-                    end += 1u64
-                }
-                if end > start { branch = refs[start..end].clone() }
+    let branch = ""
+    let marker = "symref=HEAD:refs/heads/"
+    match find_text(refs, marker) {
+        .Some(at) => {
+            let start = at + marker.len()
+            let end = start
+            while end < refs.len() {
+                let byte = refs.byte(end)
+                if byte == ' ' || byte == '\n' || byte == '\r' || byte == '\x00' || byte == '\t' { break }
+                end += 1u64
             }
-            .None => (),
+            if end > start { branch = refs[start..end].clone() }
         }
+        .None => (),
     }
-
-    let tip = head
-    let found = for line in refs.split("\n") {
-        // Advertisement lines are `<pkt-len><40-char OID><ref name>[\0capabilities]`.
-        if line.len() >= REF_LINE_PREFIX_LENGTH {
-            let rest = line[REF_LINE_PREFIX_LENGTH..line.len()].clone()
-            let name = rest.split("\x00")[0].trim()
-            if name == "refs/heads/${branch}" {
-                let candidate = line[4u64..REF_LINE_PREFIX_LENGTH].clone()
-                if is_hex_text(candidate) {
-                    tip = candidate
-                    break true
-                }
-            }
-        }
-    } else {
-        false
-    }
-    if !branch.is_empty() && !found { return .Err("Remote branch is unavailable.") }
-    .Ok(RefAdvertisement { tip: tip, branch: branch })
+    if branch.is_empty() { return .Err("Remote has no default branch.") }
+    .Ok(RefAdvertisement { tip: head, branch: branch })
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +150,7 @@ priv fn build_upload_pack_request(tip: str, depth: u64) -> str {
 priv fn shallow_oid_from_line(line: str) -> Option<str> {
     if !line.starts_with("shallow ") { return .None }
     let oid = line[8u64..line.len()].trim()
-    if oid.len() == SHA1_HEX_LENGTH && is_hex_text(oid) { return .Some(oid.clone()) }
+    if oid.len() == SHA1_HEX_LENGTH && valid_oid(oid) { return .Some(oid.clone()) }
     .None
 }
 
@@ -209,7 +185,7 @@ priv fn parse_pack_stream(bytes: [u8]) -> std.Result<PackStream, str> {
 }
 
 /// Fetches a shallow pack for one branch and returns the pack plus its metadata.
-pub fn download_remote_pack(url: str, branch: str, depth: u64) -> std.Result<DownloadedPack, str> needs { Http } {
+pub fn download_remote_pack(url: str, depth: u64) -> std.Result<DownloadedPack, str> needs { Http } {
     if !url.starts_with("https://") { return .Err("Expected an HTTPS Git URL.") }
     let remote = "${CORS_PROXY_PREFIX}${url[8u64..url.len()]}"
 
@@ -220,7 +196,7 @@ pub fn download_remote_pack(url: str, branch: str, depth: u64) -> std.Result<Dow
     }
     if discovery.status != 200i64 { return .Err("Could not discover remote refs: ${discovery.status}") }
     let refs = std.text.from_utf8_lossy(discovery.body.view_of())
-    let advertisement = match parse_ref_advertisement(refs, branch) {
+    let advertisement = match parse_ref_advertisement(refs) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
@@ -233,7 +209,7 @@ pub fn download_remote_pack(url: str, branch: str, depth: u64) -> std.Result<Dow
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
-    if upload.status != 200i64 { return .Err("Fetch failed: ${upload.status}") }
+    if upload.status != 200i64 { return .Err("Download failed: ${upload.status}") }
     if upload.body.len() > MAX_DOWNLOAD_BYTES { return .Err("Pack exceeds the 96 MiB preview limit") }
     let stream = match parse_pack_stream(upload.body.view_of()) {
         .Ok(value) => value,
