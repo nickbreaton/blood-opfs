@@ -1,0 +1,104 @@
+/// upload-pack sends a pack without a disk index. Build a v2 index so
+/// git.object.Store can open the result through std.sys.Fs.
+namespace viewer
+
+@derive(Copy)
+priv struct Entry {
+    oid: git.Oid
+    offset: u32
+    crc: u32
+}
+
+priv fn digest(data: [u8]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn index_pack(pack: [u8]) -> Vec<u8> fails { git.Error } {
+    let count = git.pack.validate_pack_header(.Sha1,pack,pack.len)?
+    let end = pack.len - 20
+    let checksum = digest(pack[0..end])
+    for j in 0..20 {
+        if checksum[j] != pack[end+j] { fail .ChecksumMismatch }
+    }
+    if count > 100000 { fail .ObjectTooLarge { size: count.to_u64() } }
+    let offsets: Map<u64,u64> = Map.new()
+    let ids: Map<git.Oid,u64> = Map.new()
+    let objects: Vec<git.object.Object> = []
+    let entries: Vec<Entry> = []
+    let fan: [u32; 256] = [0; 256]
+    let i: u64 = 12
+    let total: u64 = 0
+    let scratch = std.compress.deflate.InflateScratch.new()
+    for k in 0..count.to_u64() {
+        let start = i
+        if i >= end { fail .BadPack { at: i } }
+        let byte = pack[i]
+        let tag = (byte >> 4) & 7
+        let size = (byte & 15).to_u64()
+        let factor: u64 = 16
+        i += 1
+        while byte >= 128 {
+            if i >= end || factor > 134217728u64 { fail .BadPack { at: i } }
+            byte = pack[i]
+            size += (byte & 127).to_u64() * factor
+            factor *= 128
+            i += 1
+        }
+        if size > 134217728u64 { fail .ObjectTooLarge { size } }
+        let base = k
+        if tag == 6 {
+            if i >= end { fail .BadPack { at: i } }
+            byte = pack[i]
+            i += 1
+            let distance = (byte & 127).to_u64()
+            while byte >= 128 {
+                if i >= end || distance > start { fail .BadPack { at: i } }
+                byte = pack[i]
+                i += 1
+                distance = (distance+1)*128 + (byte & 127).to_u64()
+            }
+            if distance > start { fail .BadDelta { at: start } }
+            base = offsets.get(start-distance) catch { NotFound { .. } => fail .BadDelta { at: start } }
+        } else if tag == 7 {
+            if i+20 > end { fail .BadPack { at: i } }
+            let id = git.Oid.from_bytes(.Sha1, pack[i..i+20])?
+            base = ids.get(id) catch { NotFound { .. } => fail .BadDelta { at: start } }
+            i += 20
+        }
+        let data: Vec<u8> = []
+        let opts = std.compress.deflate.Options { max_out: size }
+        let info = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[i..end], opts, mut scratch, mut data) catch { _ => fail .DecompressFailed }
+        if info.written != size { fail .BadPack { at: i } }
+        i += info.consumed
+        let kind: git.ObjectKind = match tag {
+            1 => .Commit, 2 => .Tree, 3 => .Blob, 4 => .Tag,
+            6 | 7 => objects[base].kind,
+            _ => fail .BadPack { at: start },
+        }
+        if base != k { data = git.pack.apply_delta(objects[base].data.view_of(), data.view_of(), 134217728u64)? }
+        total += data.len()
+        if total > 134217728 { fail .ObjectTooLarge { size: total } }
+        let oid = git.Oid.hash_object(.Sha1,kind,data.view_of())
+        fan[oid.byte(0).to_u64()] += 1
+        offsets.insert(start,k)
+        ids.insert(oid,k)
+        entries.push(Entry { oid, offset: start.to_u32(), crc: std.hash.crc32(pack[start..i]) })
+        objects.push(git.object.Object { kind, data: move data })
+    }
+    if i != end { fail .BadPack { at: i } }
+    entries.sort_by { a,b => a.oid.cmp(b.oid) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0xff744f63)
+    out.push_u32_be(2)
+    let sum: u32 = 0
+    for j in 0..256 { sum += fan[j]; out.push_u32_be(sum) }
+    for e in entries { for j in 0..20 { out.push_byte(e.oid.byte(j)) } }
+    for e in entries { out.push_u32_be(e.crc) }
+    for e in entries { out.push_u32_be(e.offset) }
+    out.push_bytes(checksum)
+    let hash = digest(out.view_of())
+    out.push_bytes(hash)
+    out.into_vec()
+}

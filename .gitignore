@@ -1,0 +1,3 @@
+node_modules/
+preview/public/worker.js
+preview/public/read.wasm

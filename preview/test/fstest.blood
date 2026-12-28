@@ -1,0 +1,324 @@
+namespace fstest
+
+priv fn err(mut out: [u8], msg: str, code: i32) -> i32 {
+    let b = std.bytes.of_str(msg)
+    let n = if b.len() < out.len() { b.len() } else { out.len() }
+    for i in 0..n { out[i] = b[i] }
+    code
+}
+
+@export("view_fs_basic")
+pub fn fs_basic(mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        let r = basic(mut out)
+        if r != 0 { return r }
+        basic_errors(mut out)
+    }
+}
+
+priv fn basic(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("a/b/c") catch { e => { dbg(e); return err(mut out,"make_dir_all a/b/c",-1) } }
+    let st_c = std.sys.Fs.stat("a/b/c") catch { e => { dbg(e); return err(mut out,"stat dir",-2) } }
+    if st_c.kind != .Dir || st_c.mode != 0o040755 { return err(mut out,"stat dir kind/mode",-3) }
+    let st_root = std.sys.Fs.stat("/") catch { e => { dbg(e); return err(mut out,"stat root",-4) } }
+    if st_root.kind != .Dir || st_root.mode != 0o040755 { return err(mut out,"stat root kind/mode",-5) }
+    let has_c = std.sys.Fs.exists("a/b/c") catch { e => { dbg(e); return err(mut out,"exists dir",-6) } }
+    if !has_c { return err(mut out,"exists dir false",-7) }
+    let has_missing = std.sys.Fs.exists("a/b/missing") catch { e => { dbg(e); return err(mut out,"exists missing",-8) } }
+    if has_missing { return err(mut out,"exists missing true",-9) }
+    std.sys.Fs.write("a/b/hello",std.bytes.of_str("hello")) catch { e => { dbg(e); return err(mut out,"write hello",-10) } }
+    let hello = std.sys.Fs.read_text("a/b/hello") catch { e => { dbg(e); return err(mut out,"read_text hello",-11) } }
+    if hello != "hello" { return err(mut out,"read_text mismatch",-12) }
+    let raw = std.sys.Fs.read("a/b/hello") catch { e => { dbg(e); return err(mut out,"read hello",-13) } }
+    let raw_text = std.text.from_utf8(raw) catch { e => { dbg(e); return err(mut out,"decode raw",-14) } }
+    if raw_text != "hello" { return err(mut out,"read mismatch",-15) }
+    let into = std.bytes.Bytes.new()
+    into.push_str(">")
+    std.sys.Fs.read_into("a/b/hello",mut into) catch { e => { dbg(e); return err(mut out,"read_into",-16) } }
+    let joined = std.text.from_utf8(into.into_vec()) catch { e => { dbg(e); return err(mut out,"decode into",-17) } }
+    if joined != ">hello" { return err(mut out,"read_into did not append",-18) }
+    let st = std.sys.Fs.stat("a/b/hello") catch { e => { dbg(e); return err(mut out,"stat file",-19) } }
+    if st.kind != .File || st.len != 5 || st.mode != 0o100644 { return err(mut out,"stat file fields/mode",-20) }
+    let under_file = std.sys.Fs.exists("a/b/hello/child") catch { e => { dbg(e); return err(mut out,"exists under file",-21) } }
+    if under_file { return err(mut out,"exists under file true",-22) }
+    // Directory listing is sorted and marks hidden names and kinds.
+    std.sys.Fs.make_dir_all("listing/sub") catch { e => { dbg(e); return err(mut out,"listing dirs",-23) } }
+    std.sys.Fs.write("listing/.hidden",std.bytes.of_str("h")) catch { e => { dbg(e); return err(mut out,"listing hidden",-24) } }
+    std.sys.Fs.write("listing/a",std.bytes.of_str("a")) catch { e => { dbg(e); return err(mut out,"listing a",-25) } }
+    std.sys.Fs.write("listing/z",std.bytes.of_str("z")) catch { e => { dbg(e); return err(mut out,"listing z",-26) } }
+    std.sys.Fs.write("listing/sub/inner",std.bytes.of_str("i")) catch { e => { dbg(e); return err(mut out,"listing inner",-27) } }
+    let entries = std.sys.Fs.list("listing") catch { e => { dbg(e); return err(mut out,"list",-28) } }
+    if entries.len() != 4 { return err(mut out,"list len",-29) }
+    if entries[0].name != ".hidden" || !entries[0].hidden || entries[0].kind != .File { return err(mut out,"list first",-30) }
+    if entries[1].name != "a" || entries[1].hidden || entries[1].kind != .File { return err(mut out,"list second",-31) }
+    if entries[2].name != "sub" || entries[2].kind != .Dir { return err(mut out,"list third",-32) }
+    if entries[3].name != "z" || entries[3].kind != .File { return err(mut out,"list fourth",-33) }
+    let root_entries = std.sys.Fs.list("/") catch { e => { dbg(e); return err(mut out,"list root",-34) } }
+    if root_entries.len() == 0 { return err(mut out,"list root empty",-35) }
+    std.sys.Fs.create_dir_mode("a/empty",448) catch { e => { dbg(e); return err(mut out,"create_dir_mode",-36) } }
+    let st_created = std.sys.Fs.stat("a/empty") catch { e => { dbg(e); return err(mut out,"stat created dir",-37) } }
+    if st_created.kind != .Dir || st_created.mode != 0o040755 { return err(mut out,"created kind/mode",-38) }
+    std.sys.Fs.remove("a/empty") catch { e => { dbg(e); return err(mut out,"remove empty dir",-39) } }
+    // resolve folds existing components and keeps missing trailing names.
+    let r1 = std.sys.Fs.resolve("a/b/../b/./hello") catch { e => { dbg(e); return err(mut out,"resolve existing",-40) } }
+    if r1 != "/a/b/hello" { return err(mut out,"resolve existing value",-41) }
+    let r2 = std.sys.Fs.resolve("a/missing/child") catch { e => { dbg(e); return err(mut out,"resolve missing tail",-42) } }
+    if r2 != "/a/missing/child" { return err(mut out,"resolve missing tail value",-43) }
+    let r3 = std.sys.Fs.resolve(".") catch { e => { dbg(e); return err(mut out,"resolve dot",-44) } }
+    if r3 != "/" { return err(mut out,"resolve dot value",-45) }
+    let r4 = std.sys.Fs.resolve("/") catch { e => { dbg(e); return err(mut out,"resolve root",-46) } }
+    if r4 != "/" { return err(mut out,"resolve root value",-47) }
+    0
+}
+
+priv fn basic_errors(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    let e1: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.read("missing")?; .None } catch { e => .Some(e.kind) }
+    if e1 != .Some(.NotFound) { return err(mut out,"read missing",-50) }
+    let e2: Option<std.sys.IoKind> = try { let f = std.sys.Fs.open("missing",.WriteOnly)?; std.sys.Fs.close(f)?; .None } catch { e => .Some(e.kind) }
+    if e2 != .Some(.NotFound) { return err(mut out,"WriteOnly missing",-51) }
+    let e3: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.list("a/b/hello")?; .None } catch { e => .Some(e.kind) }
+    if e3 != .Some(.NotDir) { return err(mut out,"list file",-52) }
+    let e4: Option<std.sys.IoKind> = try { std.sys.Fs.write("a/b/hello/child",std.bytes.of_str("x"))?; .None } catch { e => .Some(e.kind) }
+    if e4 != .Some(.NotDir) { return err(mut out,"write under file",-53) }
+    let e5: Option<std.sys.IoKind> = try { std.sys.Fs.make_dir_all("a/b/hello/child")?; .None } catch { e => .Some(e.kind) }
+    if e5 != .Some(.Exists) { return err(mut out,"make_dir_all through file",-54) }
+    let e6: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.resolve("")?; .None } catch { e => .Some(e.kind) }
+    if e6 != .Some(.NotFound) { return err(mut out,"resolve empty",-55) }
+    let e7: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.resolve("a/missing/..")?; .None } catch { e => .Some(e.kind) }
+    if e7 != .Some(.NotFound) { return err(mut out,"resolve missing before dotdot",-56) }
+    let e8: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.resolve("a/b/hello/..")?; .None } catch { e => .Some(e.kind) }
+    if e8 != .Some(.NotDir) { return err(mut out,"resolve file before dotdot",-57) }
+    let e9: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.resolve("a/b/hello/")?; .None } catch { e => .Some(e.kind) }
+    if e9 != .Some(.NotDir) { return err(mut out,"resolve trailing slash on file",-58) }
+    let e10: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.resolve("a/b/hello/.")?; .None } catch { e => .Some(e.kind) }
+    if e10 != .Some(.NotDir) { return err(mut out,"resolve dot on file",-59) }
+    0
+}
+
+@export("view_fs_fds")
+pub fn fs_fds(mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        fd_tests(mut out)
+    }
+}
+
+
+priv fn fd_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("fd.bin",.ReadWriteCreate) catch { e => { dbg(e); return err(mut out,"open create",-1) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str("abc").view_of()) catch { e => { dbg(e); return err(mut out,"write_all abc",-2) } }
+    let __v1 = std.sys.Fs.size(fd) catch { e => { dbg(e); return err(mut out,"size abc",-3) } }
+    if __v1 != 3 { return err(mut out,"size not 3",-4) }
+    let __v2 = std.sys.Fs.write_at(fd,1,std.bytes.of_str("XY").view_of()) catch { e => { dbg(e); return err(mut out,"write_at",-5) } }
+    if __v2 != 2 { return err(mut out,"write_at count",-6) }
+    let __v3 = std.sys.Fs.read_text("fd.bin") catch { e => { dbg(e); return err(mut out,"read after write_at",-7) } }
+    if __v3 != "aXY" { return err(mut out,"write_at contents",-8) }
+    let fd2 = std.sys.Fs.open("fd.bin",.Read) catch { e => { dbg(e); return err(mut out,"open read",-9) } }
+    defer std.sys.Fs.close_quiet(move fd2)
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_some(fd2,mut got) catch { e => { dbg(e); return err(mut out,"read_some",-10) } }
+    if n != 3 { return err(mut out,"read_some count",-10) }
+    let got_text = std.text.from_utf8(got.into_vec()) catch { e => { dbg(e); return err(mut out,"decode read_some",-11) } }
+    if got_text != "aXY" { return err(mut out,"read_some value",-12) }
+    let again = std.bytes.Bytes.new()
+    let __v4 = std.sys.Fs.read_some(fd2,mut again) catch { e => { dbg(e); return err(mut out,"read_some eof",-13) } }
+    if __v4 != 0 { return err(mut out,"read_some not eof",-14) }
+    let pos = std.bytes.Bytes.new()
+    let __v5 = std.sys.Fs.read_at(fd2,1,2,mut pos) catch { e => { dbg(e); return err(mut out,"read_at",-15) } }
+    if __v5 != 2 { return err(mut out,"read_at count",-16) }
+    let __v6 = std.text.from_utf8(pos.into_vec()) catch { e => { dbg(e); return err(mut out,"decode read_at",-17) } }
+    if __v6 != "XY" { return err(mut out,"read_at value",-18) }
+    let tail = std.bytes.Bytes.new()
+    let all = std.sys.Fs.read_at(fd2,1,99,mut tail) catch { e => { dbg(e); return err(mut out,"read_at tail",-19) } }
+    if all != 2 { return err(mut out,"read_at tail count",-20) }
+    let zero = std.bytes.Bytes.new()
+    let __v7 = std.sys.Fs.read_some_max(fd2,mut zero,0) catch { e => { dbg(e); return err(mut out,"read_some_max 0",-21) } }
+    if __v7 != 0 || zero.len() != 0 { return err(mut out,"read_some_max 0 value",-22) }
+    std.sys.Fs.sync(fd,.Stable) catch { e => { dbg(e); return err(mut out,"sync",-23) } }
+    std.sys.Fs.truncate(fd,6) catch { e => { dbg(e); return err(mut out,"truncate extend",-24) } }
+    let __v8 = std.sys.Fs.size(fd) catch { e => { dbg(e); return err(mut out,"size extended",-25) } }
+    if __v8 != 6 { return err(mut out,"extend size",-26) }
+    let ext = std.sys.Fs.read("fd.bin") catch { e => { dbg(e); return err(mut out,"read extended",-27) } }
+    if ext.len() != 6 || ext[0] != 97 || ext[1] != 88 || ext[2] != 89 || ext[3] != 0 || ext[4] != 0 || ext[5] != 0 { return err(mut out,"extend zeros",-28) }
+    let __v9 = std.sys.Fs.write_at(fd,5,std.bytes.of_str("Z").view_of()) catch { e => { dbg(e); return err(mut out,"write_at extend",-29) } }
+    if __v9 != 1 { return err(mut out,"write_at extend count",-30) }
+    let now = std.sys.Fs.read("fd.bin") catch { e => { dbg(e); return err(mut out,"read after extend write",-31) } }
+    if now.len() != 6 || now[3] != 0 || now[4] != 0 || now[5] != 90 { return err(mut out,"write_at extend bytes",-32) }
+    std.sys.Fs.truncate(fd,2) catch { e => { dbg(e); return err(mut out,"truncate shrink",-33) } }
+    let __v10 = std.sys.Fs.read_text("fd.bin") catch { e => { dbg(e); return err(mut out,"read shrunk",-34) } }
+    if __v10 != "aX" { return err(mut out,"shrunk value",-35) }
+    let st = std.sys.Fs.stat_fd(fd) catch { e => { dbg(e); return err(mut out,"stat_fd",-36) } }
+    if st.kind != .File || st.len != 2 || st.mode != 0o100644 { return err(mut out,"stat_fd fields/mode",-37) }
+    let st2 = std.sys.Fs.stat_fd(fd) catch { e => { dbg(e); return err(mut out,"stat_fd cached",-38) } }
+    if st2.len != 2 || st2.inode != st.inode || st2.modified.ns != st.modified.ns { return err(mut out,"stat_fd cached fields",-39) }
+    let sized = std.sys.Fs.size(fd) catch { e => { dbg(e); return err(mut out,"size fast path",-40) } }
+    if sized != 2 { return err(mut out,"size fast path value",-41) }
+    0
+}
+
+@export("view_fs_modes")
+pub fn fs_modes(mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        mode_tests(mut out)
+    }
+}
+
+priv fn mode_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    // ReadWriteCreate keeps an existing file; ReadWriteCreateTrunc empties it.
+    std.sys.Fs.write("keep",std.bytes.of_str("keep")) catch { e => { dbg(e); return err(mut out,"write keep",-1) } }
+    let k = std.sys.Fs.open("keep",.ReadWriteCreate) catch { e => { dbg(e); return err(mut out,"open keep",-2) } }
+    std.sys.Fs.close(k) catch { e => { dbg(e); return err(mut out,"close keep",-3) } }
+    let __v11 = std.sys.Fs.read_text("keep") catch { e => { dbg(e); return err(mut out,"read keep",-4) } }
+    if __v11 != "keep" { return err(mut out,"keep truncated",-5) }
+    let t = std.sys.Fs.open("keep",.ReadWriteCreateTrunc) catch { e => { dbg(e); return err(mut out,"open trunc",-6) } }
+    defer std.sys.Fs.close_quiet(move t)
+    let __v12 = std.sys.Fs.size(t) catch { e => { dbg(e); return err(mut out,"size trunc",-7) } }
+    if __v12 != 0 { return err(mut out,"trunc size",-8) }
+    std.sys.Fs.write_all(t,std.bytes.of_str("new").view_of()) catch { e => { dbg(e); return err(mut out,"write trunc",-9) } }
+    let __v13 = std.sys.Fs.read_text("keep") catch { e => { dbg(e); return err(mut out,"read trunc",-11) } }
+    if __v13 != "new" { return err(mut out,"trunc value",-12) }
+    // CreateNew and ReadWriteCreateNew refuse existing paths.
+    let c: Option<std.sys.IoKind> = try { let f = std.sys.Fs.open("keep",.CreateNew)?; std.sys.Fs.close(f)?; .None } catch { e => .Some(e.kind) }
+    if c != .Some(.Exists) { return err(mut out,"CreateNew existing",-13) }
+    let cn: Option<std.sys.IoKind> = try { let f = std.sys.Fs.open("keep",.ReadWriteCreateNew)?; std.sys.Fs.close(f)?; .None } catch { e => .Some(e.kind) }
+    if cn != .Some(.Exists) { return err(mut out,"ReadWriteCreateNew existing",-14) }
+    let fresh = std.sys.Fs.open("fresh",.ReadWriteCreateNew) catch { e => { dbg(e); return err(mut out,"ReadWriteCreateNew new",-15) } }
+    defer std.sys.Fs.close_quiet(move fresh)
+    std.sys.Fs.write_all(fresh,std.bytes.of_str("fresh").view_of()) catch { e => { dbg(e); return err(mut out,"write fresh",-16) } }
+    // Append adds at the end; write_at rejects append descriptors.
+    let a = std.sys.Fs.open("log",.Append) catch { e => { dbg(e); return err(mut out,"open append new",-18) } }
+    defer std.sys.Fs.close_quiet(move a)
+    std.sys.Fs.write_all(a,std.bytes.of_str("ab").view_of()) catch { e => { dbg(e); return err(mut out,"append ab",-19) } }
+    let ae: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.write_at(a,0,std.bytes.of_str("X").view_of())?; .None } catch { e => .Some(e.kind) }
+    if ae != .Some(.Invalid) { return err(mut out,"write_at append",-20) }
+    let a2 = std.sys.Fs.open("log",.Append) catch { e => { dbg(e); return err(mut out,"reopen append",-22) } }
+    defer std.sys.Fs.close_quiet(move a2)
+    std.sys.Fs.write_all(a2,std.bytes.of_str("cd").view_of()) catch { e => { dbg(e); return err(mut out,"append cd",-23) } }
+    let __v14 = std.sys.Fs.read_text("log") catch { e => { dbg(e); return err(mut out,"read log",-25) } }
+    if __v14 != "abcd" { return err(mut out,"append value",-26) }
+    // WriteOnly keeps the file size until written; ReadCreate keeps existing data.
+    let w = std.sys.Fs.open("keep",.WriteOnly) catch { e => { dbg(e); return err(mut out,"open WriteOnly",-27) } }
+    defer std.sys.Fs.close_quiet(move w)
+    let __v15 = std.sys.Fs.size(w) catch { e => { dbg(e); return err(mut out,"size WriteOnly",-28) } }
+    if __v15 != 3 { return err(mut out,"WriteOnly truncated",-29) }
+    let probe = std.bytes.Bytes.new()
+    let we: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.read_at(w,0,1,mut probe)?; .None } catch { e => .Some(e.kind) }
+    if we != .Some(.Denied) { return err(mut out,"read_at WriteOnly",-30) }
+    let w2 = std.sys.Fs.open("keep",.WriteOnly) catch { e => { dbg(e); return err(mut out,"reopen WriteOnly",-31) } }
+    defer std.sys.Fs.close_quiet(move w2)
+    std.sys.Fs.write_all(w2,std.bytes.of_str("X").view_of()) catch { e => { dbg(e); return err(mut out,"WriteOnly write",-32) } }
+    let __v16 = std.sys.Fs.read_text("keep") catch { e => { dbg(e); return err(mut out,"read WriteOnly result",-34) } }
+    if __v16 != "Xew" { return err(mut out,"WriteOnly value",-35) }
+    let rc = std.sys.Fs.open("keep",.ReadCreate) catch { e => { dbg(e); return err(mut out,"open ReadCreate existing",-36) } }
+    defer std.sys.Fs.close_quiet(move rc)
+    let __v17 = std.sys.Fs.size(rc) catch { e => { dbg(e); return err(mut out,"size ReadCreate",-37) } }
+    if __v17 != 3 { return err(mut out,"ReadCreate truncated",-38) }
+    let rc2 = std.sys.Fs.open("empty-read",.ReadCreate) catch { e => { dbg(e); return err(mut out,"open ReadCreate new",-40) } }
+    defer std.sys.Fs.close_quiet(move rc2)
+    let __v18 = std.sys.Fs.size(rc2) catch { e => { dbg(e); return err(mut out,"size ReadCreate new",-41) } }
+    if __v18 != 0 { return err(mut out,"ReadCreate new size",-42) }
+    // Read-only descriptors reject writes.
+    let ro = std.sys.Fs.open("keep",.Read) catch { e => { dbg(e); return err(mut out,"open Read",-44) } }
+    defer std.sys.Fs.close_quiet(move ro)
+    let re: Option<std.sys.IoKind> = try { std.sys.Fs.write_all(ro,std.bytes.of_str("Q").view_of())?; .None } catch { e => .Some(e.kind) }
+    if re != .Some(.Denied) { return err(mut out,"write to Read fd",-45) }
+    let te: Option<std.sys.IoKind> = try { std.sys.Fs.truncate(ro,0)?; .None } catch { e => .Some(e.kind) }
+    if te != .Some(.Denied) { return err(mut out,"truncate Read fd",-46) }
+    0
+}
+
+@export("view_fs_mutations")
+pub fn fs_mutations(mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        mutation_tests(mut out)
+    }
+}
+
+priv fn mutation_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("m/tree/sub") catch { e => { dbg(e); return err(mut out,"make tree",-1) } }
+    std.sys.Fs.write("m/tree/file",std.bytes.of_str("value")) catch { e => { dbg(e); return err(mut out,"write tree file",-2) } }
+    std.sys.Fs.write("m/tree/sub/deep",std.bytes.of_str("deep")) catch { e => { dbg(e); return err(mut out,"write deep",-3) } }
+    // Rename a file and a directory tree.
+    std.sys.Fs.rename("m/tree/file","m/renamed") catch { e => { dbg(e); return err(mut out,"rename file",-4) } }
+    if std.sys.Fs.exists("m/tree/file") catch { e => { dbg(e); return err(mut out,"exists old name",-5) } } { return err(mut out,"old name remains",-6) }
+    let __v19 = std.sys.Fs.read_text("m/renamed") catch { e => { dbg(e); return err(mut out,"read renamed",-7) } }
+    if __v19 != "value" { return err(mut out,"renamed value",-8) }
+    std.sys.Fs.write("m/tree/sub/extra",std.bytes.of_str("extra")) catch { e => { dbg(e); return err(mut out,"write extra",-9) } }
+    std.sys.Fs.rename("m/tree","m/moved") catch { e => { dbg(e); return err(mut out,"rename dir",-10) } }
+    if std.sys.Fs.exists("m/tree") catch { e => { dbg(e); return err(mut out,"exists old dir",-11) } } { return err(mut out,"old dir remains",-12) }
+    let __v20 = std.sys.Fs.read_text("m/moved/sub/deep") catch { e => { dbg(e); return err(mut out,"read moved deep",-13) } }
+    if __v20 != "deep" { return err(mut out,"moved deep value",-14) }
+    let __v21 = std.sys.Fs.read_text("m/moved/sub/extra") catch { e => { dbg(e); return err(mut out,"read moved extra",-15) } }
+    if __v21 != "extra" { return err(mut out,"moved extra value",-16) }
+    std.sys.Fs.rename("m/renamed","m/renamed") catch { e => { dbg(e); return err(mut out,"rename self",-17) } }
+    let rm: Option<std.sys.IoKind> = try { std.sys.Fs.rename("m/missing","m/x")?; .None } catch { e => .Some(e.kind) }
+    if rm != .Some(.NotFound) { return err(mut out,"rename missing",-18) }
+    let rp: Option<std.sys.IoKind> = try { std.sys.Fs.rename("m/renamed","nope/x")?; .None } catch { e => .Some(e.kind) }
+    if rp != .Some(.NotFound) { return err(mut out,"rename missing parent",-19) }
+    // Renaming over an existing file replaces it.
+    std.sys.Fs.write("m/target",std.bytes.of_str("old")) catch { e => { dbg(e); return err(mut out,"write target",-20) } }
+    std.sys.Fs.rename("m/renamed","m/target") catch { e => { dbg(e); return err(mut out,"rename overwrite",-21) } }
+    let __v22 = std.sys.Fs.read_text("m/target") catch { e => { dbg(e); return err(mut out,"read overwritten",-22) } }
+    if __v22 != "value" { return err(mut out,"overwrite value",-23) }
+    // Copy file, replace and exclusive modes.
+    std.sys.Fs.write("m/copy",std.bytes.of_str("copy")) catch { e => { dbg(e); return err(mut out,"write copy",-24) } }
+    let __v23 = std.sys.Fs.copy_file_with("m/copy","m/copy2",std.sys.CopyOptions {}) catch { e => { dbg(e); return err(mut out,"copy file",-25) } }
+    if __v23 != 4 { return err(mut out,"copy count",-26) }
+    let __v24 = std.sys.Fs.read_text("m/copy2") catch { e => { dbg(e); return err(mut out,"read copy",-27) } }
+    if __v24 != "copy" { return err(mut out,"copy value",-28) }
+    std.sys.Fs.write("m/copy2",std.bytes.of_str("longer")) catch { e => { dbg(e); return err(mut out,"write copy2",-29) } }
+    let ex: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.copy_file_with("m/copy","m/copy2",std.sys.CopyOptions { overwrite: .FailIfExists })?; .None } catch { e => .Some(e.kind) }
+    if ex != .Some(.Exists) { return err(mut out,"copy FailIfExists",-30) }
+    let __v25 = std.sys.Fs.read_text("m/copy2") catch { e => { dbg(e); return err(mut out,"read copy2 after fail",-31) } }
+    if __v25 != "longer" { return err(mut out,"FailIfExists modified target",-32) }
+    let selfc: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.copy_file_with("m/copy","m/copy",std.sys.CopyOptions {})?; .None } catch { e => .Some(e.kind) }
+    if selfc != .Some(.Invalid) { return err(mut out,"copy self",-33) }
+    let copydir: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.copy_file_with("m/moved","m/moved2",std.sys.CopyOptions {})?; .None } catch { e => .Some(e.kind) }
+    if copydir != .Some(.IsDir) { return err(mut out,"copy dir",-34) }
+    let copymiss: Option<std.sys.IoKind> = try { let _ = std.sys.Fs.copy_file_with("m/nope","m/x",std.sys.CopyOptions {})?; .None } catch { e => .Some(e.kind) }
+    if copymiss != .Some(.NotFound) { return err(mut out,"copy missing",-35) }
+    // Remove, non-empty refusal, and recursive removal.
+    std.sys.Fs.remove("m/copy") catch { e => { dbg(e); return err(mut out,"remove file",-36) } }
+    if std.sys.Fs.exists("m/copy") catch { e => { dbg(e); return err(mut out,"exists removed",-37) } } { return err(mut out,"removed file remains",-38) }
+    let rmiss: Option<std.sys.IoKind> = try { std.sys.Fs.remove("m/copy")?; .None } catch { e => .Some(e.kind) }
+    if rmiss != .Some(.NotFound) { return err(mut out,"remove missing",-39) }
+    let rne: Option<std.sys.IoKind> = try { std.sys.Fs.remove("m/moved")?; .None } catch { e => .Some(e.kind) }
+    if rne != .Some(.NotEmpty) { return err(mut out,"remove non-empty dir",-40) }
+    std.sys.Fs.remove_tree("m/moved") catch { e => { dbg(e); return err(mut out,"remove_tree dir",-41) } }
+    if std.sys.Fs.exists("m/moved") catch { e => { dbg(e); return err(mut out,"exists removed tree",-42) } } { return err(mut out,"removed tree remains",-43) }
+    std.sys.Fs.remove_tree("m/moved") catch { e => { dbg(e); return err(mut out,"remove_tree missing",-44) } }
+    std.sys.Fs.remove_tree("m/never/existed") catch { e => { dbg(e); return err(mut out,"remove_tree missing parent",-45) } }
+    std.sys.Fs.write("m/single",std.bytes.of_str("s")) catch { e => { dbg(e); return err(mut out,"write single",-46) } }
+    std.sys.Fs.remove_tree("m/single") catch { e => { dbg(e); return err(mut out,"remove_tree file",-47) } }
+    if std.sys.Fs.exists("m/single") catch { e => { dbg(e); return err(mut out,"exists single",-48) } } { return err(mut out,"single remains",-49) }
+    // Unsupported link and lock operations are explicit failures.
+    let lk: Option<std.sys.IoKind> = try { std.sys.Fs.read_link("m/target")?; .None } catch { e => .Some(e.kind) }
+    if lk != .Some(.Invalid) { return err(mut out,"read_link",-50) }
+    0
+}
+
+@export("view_fs_cache")
+pub fn fs_cache(mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        cache_step(mut out)
+    }
+}
+
+priv fn cache_step(mut out: [u8]) -> i32 needs { std.sys.Fs } {
+    std.sys.Fs.write("cache.txt",std.bytes.of_str("cached")) catch { e => { dbg(e); return err(mut out,"cache write",-1) } }
+    let a = std.sys.Fs.read_text("cache.txt") catch { e => { dbg(e); return err(mut out,"cache path read",-2) } }
+    if a != "cached" { return err(mut out,"cache path value",-3) }
+    let fd = std.sys.Fs.open("cache.txt",.Read) catch { e => { dbg(e); return err(mut out,"cache open",-4) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_some(fd,mut b) catch { e => { dbg(e); return err(mut out,"cache read_some",-5) } }
+    if n != 6 { return err(mut out,"cache read_some count",-6) }
+    let s = std.text.from_utf8(b.into_vec()) catch { e => { dbg(e); return err(mut out,"cache decode",-7) } }
+    if s != "cached" { return err(mut out,"cache read value",-8) }
+    let p = std.bytes.Bytes.new()
+    let m = std.sys.Fs.read_at(fd,1,2,mut p) catch { e => { dbg(e); return err(mut out,"cache read_at",-9) } }
+    if m != 2 { return err(mut out,"cache read_at count",-10) }
+    let q = std.text.from_utf8(p.into_vec()) catch { e => { dbg(e); return err(mut out,"cache read_at decode",-11) } }
+    if q != "ac" { return err(mut out,"cache read_at value",-12) }
+    0
+}

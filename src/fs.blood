@@ -1,0 +1,140 @@
+namespace opfs
+
+pub shareable extern service Host {
+    fn request(op: [u8], path: [u8], data: [u8], fd: i32, at: u64, len: u64) -> i64 = "opfs_request"
+    fn take(mut data: [u8]) = "opfs_take"
+    fn meta(field: i32) -> i64 = "opfs_meta"
+}
+
+priv fn call(op: str, path: str, data: [u8], fd: i32, at: u64, len: u64) -> u64 needs { Host } fails { std.sys.IoError } {
+    let n = Host.request(std.bytes.of_str(op).view_of(),std.bytes.of_str(path).view_of(),data,fd,at,len)
+    if n < 0 {
+        let kind: std.sys.IoKind = match n {
+            -1 => .NotFound, -2 => .Denied, -3 => .Exists, -4 => .NotDir,
+            -5 => .IsDir, -6 => .Invalid, -7 => .NotEmpty, -8 => .WouldBlock,
+            _ => .Other { code: n.to_i32() },
+        }
+        fail std.sys.io(kind,path)
+    }
+    n.to_u64()
+}
+
+priv fn ask(op: str, path: str, fd: i32, at: u64, len: u64) -> u64 needs { Host } fails { std.sys.IoError } {
+    let empty: Vec<u8> = []
+    call(op,path,empty.view_of(),fd,at,len)?
+}
+
+priv fn fetch(op: str, path: str, fd: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { Host } fails { std.sys.IoError } {
+    let n = ask(op,path,fd,at,len)?
+    let start = into.len()
+    into.resize(start+n,0)
+    Host.take(mut into.slice_mut(start,start+n))
+    n
+}
+
+priv fn load(op: str, path: str, fd: i32) -> Vec<u8> needs { Host } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = fetch(op,path,fd,0,0,mut buf)?
+    buf.into_vec()
+}
+
+priv fn info(path: str, fd: i32) -> std.sys.Stat needs { Host } fails { std.sys.IoError } {
+    let len = ask("stat",path,fd,0,0)?
+    let is_dir = Host.meta(0) == 1
+    std.sys.Stat {
+        kind: if is_dir { .Dir } else { .File },
+        len, modified: std.time.Timestamp { ns: Host.meta(1) },
+        inode: Host.meta(2).to_u64(), nlink: 1,
+        mode: if is_dir { 0o040755 } else { 0o100644 },
+    }
+}
+
+priv fn present(path: str) -> bool needs { Host } fails { std.sys.IoError } {
+    try { let _ = info(path,0)?; true } catch { e => if e.kind == .NotFound || e.kind == .NotDir { false } else { fail e } }
+}
+
+priv fn handle(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Host } fails { std.sys.IoError } {
+    // Read, write, create, exclusive, truncate, append.
+    let flags: u64 = match how {
+        .Read => 1, .ReadNonBlock => 1, .ReadNonBlockNoFollow => 1,
+        .WriteOnly => 2, .WriteOnlyNoFollow => 2,
+        .ReadWrite => 3, .ReadWriteNoFollow => 3,
+        .ReadWriteCreate => 7, .ReadWriteCreateNoFollow => 7,
+        .ReadCreate => 5, .Truncate => 22, .Append => 38,
+        .CreateNew => 14, .ReadWriteCreateNew => 15, .ReadWriteCreateTrunc => 23,
+    }
+    std.os.from_raw(ask("open",path,0,flags,0)?.to_i32())
+}
+
+priv fn os(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    std.text.from_utf8_slice(path.view_of()) catch { std.Malformed { .. } => fail std.sys.io(.Invalid,path.display_safe()) }
+}
+
+priv fn simple(op: str, path: str) needs { Host } fails { std.sys.IoError } {
+    let _ = ask(op,path,0,0,0)?
+}
+
+priv fn rename_path(from: str, to: str) needs { Host } fails { std.sys.IoError } {
+    let _ = call("rename",from,std.bytes.of_str(to).view_of(),0,0,0)?
+}
+
+pub bundle Mounted = { Host, Fs }
+
+pub layer Fs: std.sys.Fs needs { Host } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { load("read",path,0)? }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { .None }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let _ = fetch("read",path,0,0,0,mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.text.from_utf8(load("read",path,0)?)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { let _ = call("write",path,bytes.view_of(),0,0,0)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { 
+        let names = std.text.from_utf8(load("list",dir,0)?) ?? fail std.sys.io(.Invalid,dir)
+        let entries: Vec<std.sys.DirEntry> = []
+        for item in names.split("\x00") {
+            if item.is_empty() { continue }
+            let name = item[1..item.len()].clone()
+            let hidden = name.starts_with(".")
+            entries.push(std.sys.DirEntry { name, hidden, kind: if item.starts_with("d") { .Dir } else { .File } })
+        }
+        entries
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { info(path,0)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { info("",fd.borrow().raw_fd())? }
+    fn remove(path: str) fails { std.sys.IoError } { simple("remove",path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { rename_path(from,to)? }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { simple("mkdir",path)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.Invalid,path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.text.from_utf8(load("resolve",path,0)?) ?? fail std.sys.io(.Invalid,path) }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { present(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { simple("mkdirs",path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { simple("tree",path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { handle(path,how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fetch("next","",fd.borrow().raw_fd(),0,65536,mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { let _ = call("put","",bytes,fd.borrow().raw_fd(),0,0)? }
+    fn sync(fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { let _ = ask("sync","",fd.borrow().raw_fd(),0,0)? }
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP,"lock") }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { info("",fd.borrow().raw_fd())?.len }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fetch("at","",fd.borrow().raw_fd(),at,len,mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { call("patch","",bytes,fd.borrow().raw_fd(),at,0)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { let _ = ask("truncate","",fd.borrow().raw_fd(),len,0)? }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0,Host.meta(3).to_u64()) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { let exclusive: u64 = if opts.overwrite == .FailIfExists { 1 } else { 0 }; call("copy",from,std.bytes.of_str(to).view_of(),0,exclusive,0)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = ask("close","",std.os.into_raw(move fd),0,0)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { handle(os(path)?,how)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let _ = fetch("read",os(path)?,0,0,0,mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { let _ = call("write",os(path)?,bytes.view_of(),0,0,0)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { info(os(path)?,0)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { info(os(path)?,0)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { present(os(path)?)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { simple("remove",os(path)?)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { rename_path(os(from)?,os(to)?)? }
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP,to.display_safe()) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { simple("mkdir",os(path)?)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { simple("syncdir",os(dir)?)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.ReadMap.from_vec(load("read",os(path)?,0)?) }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.ReadMap.from_vec(load("read","",fd.borrow().raw_fd())?) }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.SharedReadMap.from_vec(load("read","",fd.borrow().raw_fd())?) }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0 { return 0 }
+        fetch("next","",fd.borrow().raw_fd(),0,if max_bytes > 65536 { 65536 } else { max_bytes },mut into)?
+    }
+}

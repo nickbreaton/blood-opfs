@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Repository files</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;background:#000;color:#fafafa;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+body{margin:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+[hidden]{display:none!important}
+header,form,nav,.path{display:flex;align-items:center;gap:12px}
+header,nav,.path{padding:0 18px;flex:none;border-bottom:1px solid #252525}
+header{height:72px;justify-content:flex-start}
+form{width:100%;gap:8px;min-width:0}
+button,input,select{color:inherit;font:inherit;background:none;border:0;min-width:0}
+button,select,summary{cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.55}
+input{background:#121212;border:1px solid #323232;flex:1;border-radius:8px;padding:0 12px;height:44px;font-size:16px}
+form button{height:44px;background:white;color:black;border-radius:8px;font-weight:600;padding:0 18px}
+#status{font-size:13px;color:#aaa;margin:0;padding:12px 18px;overflow-wrap:anywhere}
+#workspace{flex:1;display:flex;flex-direction:column;min-height:0;visibility:hidden}
+nav{height:52px;gap:12px}
+select{font-weight:600;max-width:70%;height:44px;text-overflow:ellipsis}
+nav button,.path button{color:#ddd;min-height:44px;padding:0 4px}
+#remove{margin-left:auto;color:#aaa}
+main{display:grid;grid-template-columns:clamp(225px,24%,340px) minmax(0,1fr);flex:1;min-height:0}
+aside,pre{overflow:auto;overscroll-behavior:contain;scrollbar-color:#444 transparent}
+aside{border-right:1px solid #252525;padding:10px 8px;background:#080808}
+article{display:flex;flex-direction:column;min-width:0;min-height:0}
+.path{height:46px;color:#bbb}
+#path{white-space:nowrap;overflow:auto;scrollbar-width:none}
+#size,#meta{white-space:nowrap;font-size:12px;color:#999}
+#size{margin-left:auto}
+pre{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;margin:0;padding:18px;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:#e6e6e6}
+#image{flex:1;overflow:auto;overscroll-behavior:contain;padding:18px;display:flex;align-items:flex-start;justify-content:center}
+#image img{display:block;max-width:100%;height:auto;border:1px solid #252525;background:repeating-conic-gradient(#1b1b1b 0% 25%,#101010 0% 50%) 50%/16px 16px}
+summary,aside button{display:flex;align-items:center;gap:8px;min-height:32px;padding:6px 10px;border-radius:5px;text-align:left;width:100%;overflow-wrap:anywhere}
+summary::-webkit-details-marker{display:none}
+summary:before{content:"";width:6px;height:6px;border:solid #aaa;border-width:1px 1px 0 0;transform:rotate(45deg);flex:none;margin-right:4px}
+details[open]>summary:before{transform:rotate(135deg)}
+details>div{margin-left:13px;border-left:1px solid #292929;padding-left:4px}
+aside button{color:#ccc;padding-left:29px}
+@media(hover:hover){summary:hover,aside button:hover{background:#181818}}
+aside button[aria-current]{color:#fff;background:#292929}
+#files{display:none}
+@media(pointer:coarse){summary,aside button{min-height:44px;font-size:15px}}
+@media(max-width:680px),(max-height:480px){
+header,nav,.path{padding:0 12px;gap:8px}
+header{height:64px}
+#meta,#size{display:none}
+form{width:100%;max-width:none}
+select{flex:1;max-width:none}
+main{display:flex}
+article,aside{flex:1}
+aside{display:none;border:0}
+main.browse aside{display:block}
+main.browse article{display:none}
+#files{display:block}
+pre{padding:12px;font-size:14px}
+#image{padding:12px}
+}
+#revision{font:13px monospace;white-space:nowrap}
+nav button{flex:none}
+dialog{background:#090909;border:1px solid #333;border-radius:12px;padding:14px;width:min(560px,96%);max-height:80dvh}
+dialog::backdrop{background:#000a}
+dialog[open]{display:flex;flex-direction:column;gap:10px}
+dialog form{flex:none}
+dialog button{min-height:44px}
+#log{overflow:auto;overscroll-behavior:contain}
+#log button{display:grid;grid-template-columns:8ch 1fr;gap:14px;width:100%;align-items:center;text-align:left;border-top:1px solid #222}
+#log button:hover,#log button[aria-current]{background:#202020}
+#log span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#historyHead{display:flex;align-items:center;gap:12px}
+#historyHead strong{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#notice{color:#bbb;overflow-wrap:anywhere;font-size:13px}
+@media(max-width:680px){nav{gap:4px}nav select{font-size:16px}}
+</style>
+</head>
+<body>
+<header>
+<form><input type="url" required aria-label="Repository URL" placeholder="HTTPS Git repository URL" inputmode="url" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false"><button disabled>Clone</button></form>
+</header>
+<p role="status" id="status" hidden></p>
+<section id="workspace">
+<nav><button id="files" aria-label="Files">‹ Files</button><select aria-label="Saved repositories"></select><button id="revision" aria-label="Commits" aria-haspopup="dialog"></button><span id="meta"></span><button id="remove">Remove</button></nav>
+<main class="browse"><aside aria-label="Files"></aside><article><div class="path"><span id="path"></span><span id="size"></span></div><pre tabindex="0"></pre><div id="image" hidden><img id="preview" alt=""></div></article></main>
+</section>
+<dialog aria-label="Commits">
+<div id="historyHead"><strong>Commits</strong><button id="fetch">Fetch</button><button id="close">Close</button></div>
+<form id="checkout"><input aria-label="Commit hash" placeholder="Commit hash" autocomplete="off" autocapitalize="none" spellcheck="false" required><button>Check out</button></form>
+<div id="notice" role="status"></div>
+<div id="log"></div>
+</dialog>
+<script type="module" src="app.js"></script>
+</body></html>

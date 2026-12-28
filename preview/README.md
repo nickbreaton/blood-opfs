@@ -1,0 +1,9 @@
+# Repository viewer
+
+With Blood 0.0.25 and Bun, run `bun install`, `bun run build` and `bun start` here. Open http://localhost:5192/ or serve public/ over HTTPS with `application/wasm` for WASM. `bun run build` compiles the Blood module, instruments it with Binaryen Asyncify, and bundles the worker. Run `bun run test` with Node and Chrome, or `WEBKIT=1 bun run test` with Playwright WebKit installed. `bun run test:fs` and `bun run test:fs:webkit` run the direct filesystem tests from the root `opfs` package.
+
+Paste a public HTTPS Git URL. The host must support shallow Smart HTTP and SHA-1. JavaScript handles HTTP discovery and upload-pack negotiation. Blood builds the pack index, then uses git.object.Store over the opfs package to resolve hashes and read commits, trees and blobs. The worker mounts the repository's `git` directory directly with `opfs/src/js/mount.js`, so files live as native OPFS entries and no memory filesystem or volume snapshot is involved.
+
+Clone requests ten commits from one branch. Fetch requests fifty more levels of history and updates the remote tip. Checkout changes the saved commit shown in the tree. It does not write a working copy or merge changes.
+
+Each repository has a JSON manifest and a `git` directory containing `HEAD`, `tip`, and `objects/pack` files in OPFS. The worker keeps one `openSession()` mount session per repository so repeated requests reuse open OPFS handles, and closes it when the repository is removed. Selection is also stored in OPFS. Older pack/index pairs kept under `repo/.git` are imported locally on first use. Repositories created by the earlier `git.volume` snapshot layout are not migrated; re-clone those repositories. PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, and SVG files render as images. Text previews are limited to 2 MiB, image previews to 16 MiB, and downloads to 48 MiB. Fetch can retain overlapping packs across tips. Use small repositories.

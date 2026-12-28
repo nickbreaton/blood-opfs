@@ -1,0 +1,108 @@
+namespace viewer
+
+@derive(std.Json)
+pub struct Revision { pub oid: str, pub title: str }
+
+@derive(std.Json)
+pub struct Result {
+    pub sha: str
+    pub tip: str
+    pub files: Vec<str> = []
+    pub commits: Vec<Revision> = []
+}
+
+priv fn list_tree(mut store: git.object.Store, tree: git.Oid, prefix: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > 96 { fail .BadObject { at: 0 } }
+    let t = store.read_tree(tree)?
+    for entry in t.entries {
+        let path = "$prefix${entry.name}"
+        if entry.is_dir() {
+            list_tree(mut store,entry.oid,"$path/",depth+1,mut files)?
+        } else if !entry.is_gitlink() {
+            if files.len() >= 50000 { fail .ObjectTooLarge { size: files.len() } }
+            files.push(move path)
+        }
+    }
+}
+
+priv fn run(action: str, arg: str, pack: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if action == "legacy" {
+        if arg.contains("/") || !arg.starts_with("pack-") { fail .InvalidOid }
+        std.sys.Fs.make_dir_all("objects/pack")?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(pack)
+        std.sys.Fs.write("objects/pack/$arg",bytes.into_vec())?
+        return std.bytes.of_str("{}")
+    }
+    if action == "attach" {
+        let refs = arg.split(" ")
+        if refs.len() != 2 { fail .InvalidOid }
+        std.sys.Fs.write("HEAD",std.bytes.of_str(refs[0]))?
+        std.sys.Fs.write("tip",std.bytes.of_str(refs[1]))?
+    }
+    if action == "import" {
+        let idx = index_pack(pack)?
+        let id = git.Oid.parse(arg)?
+        let base = "objects/pack/pack-${id.to_hex()}"
+        std.sys.Fs.make_dir_all("objects/pack")?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(pack)
+        std.sys.Fs.write("$base.pack",bytes.into_vec())?
+        std.sys.Fs.write("$base.idx",idx)?
+        std.sys.Fs.write("tip",std.bytes.of_str(arg))?
+        if !std.sys.Fs.exists("HEAD")? { std.sys.Fs.write("HEAD",std.bytes.of_str(arg))? }
+    }
+    let store = git.object.Store.open_dir("objects", .Sha1)?
+    let head = std.sys.Fs.read("HEAD")?
+    let tip = std.sys.Fs.read("tip")?
+    let oid = if action == "checkout" { store.resolve_prefix(arg)? } else { git.Oid.from_hex(head.view_of())? }
+    let commit = store.read_commit(oid)?
+    if action == "read" {
+        let entry = store.read_tree_path(commit.tree,arg)?
+        return store.read_blob(entry.oid)?
+    }
+    let first = git.Oid.from_hex(tip.view_of())?
+    let result = Result { sha: oid.to_hex(), tip: first.to_hex() }
+    if action == "checkout" { std.sys.Fs.write("HEAD",std.bytes.of_str(result.sha))? }
+    list_tree(mut store,commit.tree,"",0,mut result.files)?
+    if action == "history" || action == "import" {
+        let queue: Vec<git.Oid> = [first]
+        let seen: Map<git.Oid,bool> = Map.new()
+        let i: u64 = 0
+        while i < queue.len() && result.commits.len() < 500 {
+            let id = queue[i]
+            i += 1
+            if seen.contains(id) { continue }
+            seen.insert(id,true)
+            if i > 1 && !store.exists(id) { continue }
+            let c = store.read_commit(id)?
+            result.commits.push(Revision { oid: id.to_hex(), title: c.summary.clone() })
+            for parent in c.parents { queue.push(parent) }
+        }
+    }
+    std.bytes.of_str(std.json.encode(result))
+}
+
+@export("view_read")
+pub fn view_read(request: [u8], pack: [u8], mut out: [u8]) -> i32 {
+    provide { opfs.Mounted } {
+        let cmd = std.text.from_utf8_slice(request) ?? return -1
+        let split = cmd.find(" ") ?? return -1
+        let action = cmd[0..split].clone()
+        let arg = cmd[split+1..cmd.len()].clone()
+        let data = run(action,arg,pack) catch {
+            git.Error.InvalidOid => return -3,
+            git.Error.ObjectNotFound => return -3,
+            git.Error.AmbiguousPrefix => return -3,
+            git.Error.BadPack { .. } => return -5,
+            git.Error.BadDelta { .. } => return -6,
+            git.Error.DecompressFailed => return -7,
+            git.Error.ChecksumMismatch => return -8,
+            std.sys.IoError { .. } => return -9,
+            e => return -10 - std.text.show(e).len().to_i32(),
+        }
+        if data.len() > out.len() { if action == "read" { return data.len().to_i32() }; return -11 }
+        for i in 0..data.len() { out[i] = data[i] }
+        data.len().to_i32()
+    }
+}
