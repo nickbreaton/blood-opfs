@@ -18,7 +18,7 @@ Package {
         Dep { name: "opfs", allow_ffi: true },
     ],
     ffi: Ffi {
-        symbols: ["view_*", "bw_*"],
+        symbols: ["run", "view_*"],
         common: Link { ld_flags: ["--allow-undefined"] },
     },
 }

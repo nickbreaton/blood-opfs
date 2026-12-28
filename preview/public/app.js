@@ -7,8 +7,9 @@ const HOST_NOTIFY = Object.freeze({TIMEOUT: 2, MEDIA: 7})
 const decoder = new TextDecoder()
 const initialMobile = matchMedia('(max-width:680px),(max-height:480px)').matches
 const worker = new Worker(`worker.js?mobile=${initialMobile ? '1' : '0'}`, {type: 'module'})
-const postEvent = (slot, kind, payload) => worker.postMessage({type: 'event', slot, payload})
-const postNotify = (kind, reqId, payload = '') => worker.postMessage({type: 'notify', kind, reqId, payload})
+const DOM_EVENT = 0
+const postEvent = (slot, kind, payload) => worker.postMessage({kind: DOM_EVENT, id: slot, payload})
+const postNotify = (kind, reqId, payload) => worker.postMessage({kind, id: reqId, payload})
 let resolveFirstPatch
 const firstPatchApplied = new Promise((resolve) => { resolveFirstPatch = resolve })
 

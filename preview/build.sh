@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-blood build viewer.bw_open \
+blood build viewer.run \
   -o "$tmp/app.wasm" \
   --emit cdylib \
   --target wasm32-unknown-unknown \

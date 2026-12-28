@@ -9,7 +9,28 @@ const text = (ptr, len) => decoder.decode(bytes(ptr, len))
 // Only one Blood call runs at a time. JSPI lets Blood pull one chunk at a time
 // without keeping a second copy of the entire pack in JavaScript.
 let response, reader, chunk
+
+// Events wait in this stream until Blood asks for the next one.
+let event
+const events = new ReadableStream({
+  start(queue) {
+    onmessage = ({data}) => queue.enqueue({...data, payload: encoder.encode(data.payload ?? '')})
+  },
+}).getReader()
+
 const imports = {
+  view_next_event: new WebAssembly.Suspending(async () => {
+    endRun() // Close the files opened by the previous event.
+    event = (await events.read()).value
+    return BigInt(event.payload.length)
+  }),
+  view_event_kind: () => event.kind,
+  view_event_id: () => event.id,
+  view_event_take(ptr, len) { bytes(ptr, len).set(event.payload) },
+  view_patch(ptr, len) {
+    const patch = bytes(ptr, len).slice().buffer
+    postMessage({type: 'patch', bytes: patch}, [patch])
+  },
   view_http_request: new WebAssembly.Suspending(async (url, urlLen, options, optionsLen, body, bodyLen) => {
     try {
       const init = JSON.parse(text(options, optionsLen))
@@ -52,55 +73,6 @@ const root = await navigator.storage.getDirectory()
 const directory = await root.getDirectoryHandle('repositories', {create: true})
 const {api, invoke, endRun} = await openInstance(module, directory, {imports, persist: true, maxOpenFiles: 0})
 
-// Input is consumed before Blood writes the patch. Keep separate buffers
-// because an export borrows both slices for the duration of the call.
-function buffer() {
-  let ptr = 0, capacity = 0
-  return size => {
-    if (size > capacity || !ptr) {
-      if (ptr) api.blood_free(ptr, capacity)
-      capacity = Math.max(65536, size)
-      ptr = api.blood_alloc(capacity, 16) >>> 0
-      if (!ptr) throw Error('Unable to allocate WASM buffer')
-    }
-    return [ptr, capacity]
-  }
-}
-const input = buffer()
-const output = buffer()
-function write(value) {
-  const data = typeof value === 'string' ? encoder.encode(value) : value
-  const [ptr] = input(data.length)
-  bytes(ptr, data.length).set(data)
-  return [ptr, data.length]
-}
-
+// Blood runs one long loop and waits here between events.
 const mobile = new URL(location.href).searchParams.get('mobile') === '1'
-const handle = await invoke(api.bw_open, ...write(mobile ? 'mobile' : 'desktop'))
-
-async function render(fn, ...args) {
-  try {
-    let [ptr, capacity] = output(0)
-    const size = await invoke(fn, handle, ...args, ptr, capacity) >>> 0
-    if (size > capacity) {
-      // Replay the patch without repeating the user's action.
-      const grown = output(size)
-      ptr = grown[0]
-      await invoke(api.bw_flush, handle, ...grown)
-    }
-    if (size) {
-      const frame = bytes(ptr, size).slice().buffer
-      postMessage({type: 'patch', bytes: frame}, [frame])
-    }
-  } finally {
-    endRun()
-  }
-}
-
-let queue = render(api.bw_mount)
-onmessage = ({data}) => {
-  queue = queue.then(() => data.type === 'event'
-    ? render(api.bw_event, data.slot, ...write(data.payload ?? ''))
-    : render(api.bw_notify, data.kind, data.reqId, ...write(data.payload ?? ''))
-  ).catch(console.error)
-}
+await invoke(api.run, mobile ? 1 : 0)

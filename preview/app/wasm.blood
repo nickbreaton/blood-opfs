@@ -1,82 +1,55 @@
-/// Blood Web entry points. This is where the example chooses its filesystem.
+/// The program the worker runs. This is where the example chooses its filesystem.
 namespace viewer
 
-/// Swap this single bundle to `{ std.sys.MemFs }` to run Git entirely in memory.
-pub bundle Store = { opfs.Fs }
-
-// ---------------------------------------------------------------------------
-// Exported SPA ABI
-// ---------------------------------------------------------------------------
-
-/// Creates the boxed SPA state. Initial state is loaded from OPFS in `bw_mount`.
-@export("bw_open")
-pub fn bw_open(init_bytes: [u8]) -> u64 {
-    let state = AppState {}
-    let initial_mode = std.text.from_utf8_lossy(init_bytes)
-    if initial_mode == "mobile" {
-        state.mobile = .Mobile
-    } else if initial_mode == "desktop" {
-        state.mobile = .Desktop
-    }
-    std.hot.box_new<web.IslandHost<AppState, Msg>>(web.IslandHost.new<AppState, Msg>(state))
+/// The page on the other side of the worker. `next` pauses Blood until the page
+/// sends an event, then returns the size of its payload.
+priv shareable extern service Page {
+    fn next() -> i64 = "view_next_event"
+    /// 0 for a DOM event, otherwise the kind of Blood Web host notification.
+    fn kind() -> u32 = "view_event_kind"
+    /// The event handler's slot, or the id of the request being answered.
+    fn id() -> u32 = "view_event_id"
+    fn take(mut payload: [u8]) = "view_event_take"
+    fn patch(bytes: [u8]) = "view_patch"
 }
 
-@export("bw_close")
-pub fn bw_close(handle: u64) -> u32 {
-    if std.hot.try_box_drop<web.IslandHost<AppState, Msg>>(handle) { 1u32 } else { 0u32 }
-}
+/// Runs for as long as the page is open, so every event shares one filesystem.
+/// Swap `opfs.Fs` for `std.sys.MemFs` to keep repositories in memory until refresh.
+@export("run")
+pub fn run(mobile: u32) {
+    provide { opfs.Fs, Images, Http, Page } {
+        let state = AppState { mobile: if mobile == 1u32 { .Mobile } else { .Desktop } }
+        let island = web.IslandHost.new<AppState, Msg>(move state)
+        // Patches vary in size, so read them from the island instead of a fixed buffer.
+        let unused: Vec<u8> = []
 
-@export("bw_mount")
-pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
-    provide { Store, Images } {
-        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-        island.cmds.clear()
         initialize(mut island.state, mut island.cmds)
-        let next = island.begin_view()
-        draw(island.state, mut next)
-        let n = island.mount(move next, mut out)
-        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-        n
-    }
-}
+        let first = island.begin_view()
+        draw(island.state, mut first)
+        let _ = island.mount(move first, mut unused)
+        Page.patch(island.ops.to_vec())
 
-/// An action-producing reducer emits no commands or DOM changes. Replace its
-/// empty batch with the completed operation's patch in this same worker call.
-@export("bw_event")
-pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
-    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-    let n = island.dispatch(slot, std.text.from_utf8_lossy(payload), on, draw, mut out)
-    let action = std.mem.replace(mut island.state.action, RepoAction.None)
-    match action {
-        .None => (),
-        work => {
-            provide { Store, Images } {
-                run_action(mut island.state, move work, mut island.cmds)
+        while true {
+            let payload = Vec.filled<u8>(Page.next().to_u64(), 0u8)
+            Page.take(mut payload)
+            let text = std.text.from_utf8_lossy(payload)
+
+            island.ops.clear()
+            if Page.kind() == 0u32 {
+                let _ = island.dispatch(Page.id(), text, on, draw, mut unused)
+                // The click may have asked for repository work. Do it, then redraw.
+                let action = std.mem.replace(mut island.state.action, RepoAction.None)
+                if action is .None { } else {
+                    run_action(mut island.state, move action, mut island.cmds)
+                    let _ = island.settle(true, on, draw, mut unused)
+                }
+            } else {
+                let event = web.HostEvent.decode(Page.kind(), Page.id(), text)
+                island.cmds.clear()
+                let changed = notify(mut island.state, event, mut island.cmds)
+                let _ = island.settle(changed, on, draw, mut unused)
             }
-            n = island.settle(true, on, draw, mut out)
+            if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
         }
     }
-    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-    n
-}
-
-@export("bw_notify")
-pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
-    provide { Store, Images, Http } {
-        let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-        let event = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
-        island.cmds.clear()
-        let dirty = notify(mut island.state, event, mut island.cmds)
-        let n = island.settle(dirty, on, draw, mut out)
-        let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-        n
-    }
-}
-
-@export("bw_flush")
-pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(island) = std.hot.try_box_take<web.IslandHost<AppState, Msg>>(handle) else { return 0u32 }
-    let n = island.flush(mut out)
-    let _ = std.hot.try_box_put<web.IslandHost<AppState, Msg>>(handle, move island)
-    n
 }

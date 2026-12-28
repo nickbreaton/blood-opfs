@@ -44,8 +44,8 @@ priv fn cloning(state: AppState) -> bool {
     }
 }
 
-/// A DOM event can request one local operation. The worker consumes it before
-/// returning the patch, separately from the longer-lived clone timer state.
+/// A DOM event can request one local operation. The event loop consumes it before
+/// sending the patch, separately from the longer-lived clone timer state.
 pub enum RepoAction {
     None
     Clone(str)
@@ -56,7 +56,7 @@ pub enum RepoAction {
     Delete
 }
 
-/// Full SPA state, boxed in the worker by `web.IslandHost`.
+/// Full SPA state, held by `web.IslandHost` for as long as the worker runs.
 pub struct AppState {
     pub action: RepoAction = .None,
     /// Invalidate the memoized tree and preview together when their inputs change.
@@ -96,7 +96,7 @@ pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, 
 }
 
 /// UI-only changes render immediately. Repository actions defer rendering
-/// until the worker has applied the operation with its filesystem provider.
+/// until the event loop has applied the operation with its filesystem provider.
 pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
     match message {
         .UrlInput => {

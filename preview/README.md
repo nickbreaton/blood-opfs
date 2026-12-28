@@ -13,18 +13,22 @@ Open http://localhost:5192/ in a browser with WebAssembly JSPI support and click
 
 ## Start with the filesystem
 
-[wasm.blood](app/wasm.blood) chooses the filesystem in one line.
+[wasm.blood](app/wasm.blood) chooses the filesystem in one place, around the whole program.
 
 ```blood
-pub bundle Store = { opfs.Fs }
+provide { opfs.Fs, Images, Http, Page } {
+    // Draw the page, then handle events until it closes.
+}
 ```
 
-The exported entry points provide this bundle. The Git code asks only for `std.sys.Fs`. You can substitute `std.sys.MemFs` to experiment with an in-memory operation. Each provider block creates a fresh memory filesystem, so later events won't see earlier writes.
+Everything else asks only for `std.sys.Fs`. Swap `opfs.Fs` for `std.sys.MemFs` and the app works the same way, except that a refresh forgets your repositories.
+
+The loop calls `Page.next()` to wait for an event. That pauses Blood, not the browser, until the page sends one.
 
 ## Follow a file click
 
 1. [view.blood](app/view.blood) binds each file button to `Msg.OpenFile(index)`.
-2. [ui.blood](app/ui.blood) looks up the path and requests `RepoAction.Read(path)`. Blood Web's event callback has no filesystem access, so the worker runs the action inside the same exported call before returning a patch.
+2. [ui.blood](app/ui.blood) looks up the path and requests `RepoAction.Read(path)`. Blood Web's event callback has no filesystem access, so the event loop runs the action next, before sending a patch to the page.
 3. [file.blood](app/file.blood) calls `read_file` in [git.blood](app/git.blood). It opens the bare repository, resolves HEAD and reads the blob at that path.
 4. Blood prepares the preview and remembers the path on the repository. The view redraws. `View.memo` lets unrelated changes, such as typing in the URL input, skip the tree and preview.
 
