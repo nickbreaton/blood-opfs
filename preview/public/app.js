@@ -4,6 +4,8 @@ import {mount} from './opfs.blood.js'
 // Built-in Blood Web commands and notifications this app uses.
 const CLIENT_COMMAND = Object.freeze({TIMEOUT: 2, PORT: 30})
 const HOST_NOTIFY = Object.freeze({TIMEOUT: 2})
+// This app's own notifications, for downloads.
+const HTTP_CHUNK = 1001, HTTP_END = 1002
 const DOM_EVENT = 0
 
 const encoder = new TextEncoder()
@@ -19,7 +21,8 @@ const text = (ptr, len) => decoder.decode(bytes(ptr, len))
 let sendEvent
 const events = new ReadableStream({
   start(queue) {
-    sendEvent = (kind, id, payload) => queue.enqueue({kind, id, payload: encoder.encode(payload ?? '')})
+    sendEvent = (kind, id, payload = '') =>
+      queue.enqueue({kind, id, payload: typeof payload === 'string' ? encoder.encode(payload) : payload})
   },
 }).getReader()
 
@@ -100,9 +103,27 @@ const host = createHost(document.body,
 // Functions Blood calls. `Suspending` pauses Blood until the promise resolves.
 // ---------------------------------------------------------------------------
 
+// Sends one event: the next chunk, or how the download ended.
+const downloads = new Map()
+async function readChunk(id) {
+  const download = downloads.get(id)
+  let chunk, problem = ''
+  try {
+    const response = await download.response
+    download.reader ??= response.body.getReader()
+    if (response.ok) chunk = (await download.reader.read()).value
+    else problem = String(response.status)
+  } catch { problem = '0' }
+  // A cancelled download has nothing left to report.
+  if (downloads.get(id) !== download) return
+  if (chunk) return sendEvent(HTTP_CHUNK, id, chunk)
+  download.abort.abort()
+  downloads.delete(id)
+  sendEvent(HTTP_END, id, problem)
+}
+
 const FRAME_MS = 12
 let event, lastPause = 0
-let response, reader, chunk
 
 const imports = {
   view_next_event: new WebAssembly.Suspending(async () => {
@@ -122,35 +143,18 @@ const imports = {
     if (performance.now() - lastPause < FRAME_MS) return
     return new Promise(resolve => setTimeout(resolve)).then(() => { lastPause = performance.now() })
   }),
-  view_progress(ptr, len) {
-    const progress = document.getElementById('status-progress')
-    if (progress) progress.textContent = text(ptr, len)
+  view_http_start(id, url, urlLen, options, optionsLen, body, bodyLen) {
+    const abort = new AbortController()
+    const init = {...JSON.parse(text(options, optionsLen)), signal: abort.signal}
+    if (bodyLen) init.body = bytes(body, bodyLen).slice()
+    downloads.set(id, {abort, response: fetch(text(url, urlLen), init)})
+    readChunk(id)
   },
-
-  view_http_request: new WebAssembly.Suspending(async (url, urlLen, options, optionsLen, body, bodyLen) => {
-    try {
-      const init = JSON.parse(text(options, optionsLen))
-      if (bodyLen) init.body = bytes(body, bodyLen)
-      response = await fetch(text(url, urlLen), init)
-      reader = response.body?.getReader()
-      return BigInt(response.status)
-    } catch { return -1n }
-  }),
-  view_http_length() {
-    const size = Number(response.headers.get('content-length'))
-    return Number.isSafeInteger(size) && size > 0 ? BigInt(size) : 0n
+  view_http_read: id => { readChunk(id) },
+  view_http_cancel(id) {
+    downloads.get(id)?.abort.abort()
+    downloads.delete(id)
   },
-  view_http_next: new WebAssembly.Suspending(async () => {
-    try {
-      chunk = (await reader?.read())?.value
-      return BigInt(chunk?.length ?? 0)
-    } catch { return -1n }
-  }),
-  view_http_take(ptr, len) {
-    bytes(ptr, len).set(chunk)
-    chunk = null
-  },
-  view_http_cancel() { reader?.cancel().catch(() => {}) },
 
   view_image_url(ptr, len, mime, mimeLen, out, capacity) {
     let url

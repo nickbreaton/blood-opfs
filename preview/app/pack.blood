@@ -1,152 +1,261 @@
-/// Clone-only adapter for upload-pack. The native store requires an index
-/// alongside the downloaded pack, and pkg/git only reads existing indexes.
+/// Turns downloaded packs into one pack and the index that pkg/git needs to read it.
+/// Everything is read from files, so a repository can be larger than memory.
 namespace viewer
 
-const MAX_PACK_OBJECTS: u32 = 100000u32
-const MAX_U32_OFFSET: u64 = 0xffff_ffffu64
-const MAX_INFLATED_BYTES: u64 = 268435456u64
+const PACK_HEADER_BYTES: u64 = 12u64
 const SHA1_BYTES: u64 = 20u64
 const OBJ_OFS_DELTA: u8 = 6u8
 const OBJ_REF_DELTA: u8 = 7u8
+/// The index format needs a second offset table beyond this. The preview does not write one.
+const MAX_PACK_OFFSET: u64 = 0x7fff_ffffu64
+/// One unpacked file must fit in memory.
+const MAX_OBJECT_BYTES: u64 = 268435456u64
+/// Recently unpacked objects, kept because later ones are often stored as changes to them.
+const RECENT_OBJECT_BYTES: u64 = 33554432u64
+const READ_BYTES: u64 = 1048576u64
 
-pub fn import_repo_pack(base: str, tip: str, pack: [u8]) needs { std.sys.Fs, Page } fails { git.Error, std.sys.IoError } {
-    let index = build_pack_index(pack)?
-    let id = git.Oid.parse(tip)?
-    let pack_dir = "$base/objects/pack"
-    std.sys.Fs.make_dir_all(pack_dir)?
-    let prefix = "$pack_dir/pack-${id.to_hex()}"
-    std.sys.Fs.write("${prefix}.pack", pack.to_vec())?
-    std.sys.Fs.write("${prefix}.idx", index)?
-    write_ref_file(base, "HEAD", tip)?
-}
-
-/// `upload-pack` sends a self-contained `.pack` without a `.idx`. Native `git` is a
-/// read-only pack reader, so build the v2 index here using its validated entry layout
-/// and OID/delta helpers, then hand the pair to `git.object.Store`.
-@derive(Copy)
-priv struct PackIndexEntry {
+priv struct PackedObject {
     oid: git.Oid,
-    offset: u32,
+    kind: git.ObjectKind,
     crc: u32,
+    /// Where the entry starts, and where its compressed data starts.
+    offset: u64,
+    data_offset: u64,
+    /// Size of the data once inflated. For a delta this is the size of the changes.
+    size: u64,
+    /// The object a delta changes, or this object's own position.
+    base: u64,
 }
 
-priv fn sha1_digest(data: [u8]) -> [u8; 20] {
-    let hash = std.crypto.Sha1.new()
-    hash.update(data)
-    hash.finish()
+pub struct PackContents {
+    pub objects: Vec<PackedObject>,
+    /// Files that folders in this pack mention but the pack does not contain.
+    pub missing_files: Vec<str>,
 }
 
-priv fn build_pack_index(pack: [u8]) -> Vec<u8> needs { Page } fails { git.Error } {
-    let count = git.pack.validate_pack_header(.Sha1, pack, pack.len)?
-    let pack_end = pack.len - SHA1_BYTES
+// ---------------------------------------------------------------------------
+// Reading a pack from a file
+// ---------------------------------------------------------------------------
 
-    // The trailer is the SHA-1 of every byte before it.
-    let checksum = sha1_digest(pack[0..pack_end])
-    for j in 0..SHA1_BYTES {
-        if checksum[j] != pack[pack_end + j] { fail .ChecksumMismatch }
-    }
-    if count > MAX_PACK_OBJECTS { fail .ObjectTooLarge { size: count.to_u64() } }
+/// The part of the pack currently in memory.
+priv struct Window {
+    start: u64,
+    bytes: std.bytes.Bytes,
+}
 
-    let offsets: Map<u64, u64> = Map.new()
-    let index_by_oid: Map<git.Oid, u64> = Map.new()
-    let objects: Vec<git.object.Object> = []
-    let entries: Vec<PackIndexEntry> = []
-    let fanout: [u32; 256] = [0; 256]
-    let cursor: u64 = 12u64
-    let total_inflated: u64 = 0u64
+/// Makes `length` bytes at `at` available, or everything up to `end` if that is less.
+priv fn load(mut window: Window, fd: std.os.Fd, at: u64, length: u64, end: u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let needed = std.num.min(at + length, end)
+    if at >= window.start && needed <= window.start + window.bytes.len() { return }
+    window.start = at
+    window.bytes.clear()
+    let wanted = std.num.min(std.num.max(length, READ_BYTES), end - at)
+    let _ = std.sys.Fs.read_at(fd, at, wanted, mut window.bytes)?
+    if at + window.bytes.len() < needed { fail .BadPack { at: at } }
+}
+
+/// Inflates one entry's data and returns it with its compressed length.
+priv fn inflate_at(mut window: Window, mut scratch: std.compress.deflate.InflateScratch, fd: std.os.Fd, at: u64, size: u64, end: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Data that does not compress grows slightly, so allow for that.
+    load(mut window, fd, at, size + size / 8u64 + 1024u64, end)?
+    let data: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: size }
+    let input = window.bytes.view_of()
+    let result = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+        input[at - window.start..input.len()], options, mut scratch, mut data,
+    ) catch { _ => fail .DecompressFailed }
+    if result.written != size { fail .BadPack { at: at } }
+    (data, result.consumed)
+}
+
+/// Unpacks an object again after it left memory, along with whatever it is based on.
+priv fn unpack_again(objects: [PackedObject], index: u64, mut window: Window, mut scratch: std.compress.deflate.InflateScratch, fd: std.os.Fd, end: u64) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let object = objects[index]
+    let (data, _) = inflate_at(mut window, mut scratch, fd, object.data_offset, object.size, end)?
+    if object.base == index { return data }
+    let base = unpack_again(objects, object.base, mut window, mut scratch, fd, end)?
+    git.pack.apply_delta(base.view_of(), data.view_of(), MAX_OBJECT_BYTES)?
+}
+
+/// Visits every object in a pack file. The pack's checksum was checked when it was written.
+pub fn read_pack(path: str) -> PackContents needs { std.sys.Fs, Page } fails { git.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size < PACK_HEADER_BYTES + SHA1_BYTES { fail .BadPack { at: size } }
+    let end = size - SHA1_BYTES
+    let window = Window { start: 0u64, bytes: std.bytes.Bytes.new() }
+    load(mut window, fd, 0u64, PACK_HEADER_BYTES, end)?
+    let count = git.pack.validate_pack_header(.Sha1, window.bytes.view_of(), size)?.to_u64()
+
+    let objects: Vec<PackedObject> = []
+    let by_offset: Map<u64, u64> = Map.new()
+    let by_oid: Map<git.Oid, u64> = Map.new()
+    let mentioned: Set<git.Oid> = Set.new()
     let scratch = std.compress.deflate.InflateScratch.new()
+    let recent: Vec<Vec<u8>> = []
+    let recent_bytes = 0u64
+    let oldest = 0u64
+    let cursor = PACK_HEADER_BYTES
 
-    for object_index in 0..count.to_u64() {
+    for index in 0..count {
         Page.let_page_update()
-        let entry_start = cursor
-        if cursor >= pack_end { fail .BadPack { at: cursor } }
-        if entry_start > MAX_U32_OFFSET { fail .ObjectTooLarge { size: entry_start } }
+        let offset = cursor
+        if offset >= end { fail .BadPack { at: offset } }
 
-        // Entry header: 3-bit type, variable-length inflated size.
-        let byte = pack[cursor]
+        // Header: a 3-bit type, then the inflated size in 4 bits and further 7-bit groups.
+        load(mut window, fd, offset, 64u64, end)?
+        let bytes = window.bytes.view_of()
+        let at = offset - window.start
+        let byte = bytes[at]
         let tag = (byte >> 4u8) & 7u8
-        let size = (byte & 15u8).to_u64()
-        let factor: u64 = 16u64
-        cursor += 1u64
+        let inflated = (byte & 15u8).to_u64()
+        let factor = 16u64
+        at += 1u64
         while byte >= 128u8 {
-            if cursor >= pack_end || factor > MAX_INFLATED_BYTES { fail .BadPack { at: cursor } }
-            byte = pack[cursor]
-            size += (byte & 127u8).to_u64() * factor
+            if at >= bytes.len() || factor > MAX_OBJECT_BYTES { fail .BadPack { at: offset } }
+            byte = bytes[at]
+            inflated += (byte & 127u8).to_u64() * factor
             factor *= 128u64
-            cursor += 1u64
+            at += 1u64
         }
-        if size > MAX_INFLATED_BYTES { fail .ObjectTooLarge { size: size } }
+        if inflated > MAX_OBJECT_BYTES { fail .ObjectTooLarge { size: inflated } }
 
-        // Delta base: OFS_DELTA names an earlier pack offset, REF_DELTA an earlier OID.
-        let base_index = object_index
+        // A delta names its base by distance back in the pack, or by hash.
+        let base = index
         if tag == OBJ_OFS_DELTA {
-            if cursor >= pack_end { fail .BadPack { at: cursor } }
-            byte = pack[cursor]
-            cursor += 1u64
-            let distance = (byte & 127u8).to_u64()
-            while byte >= 128u8 {
-                if cursor >= pack_end || distance > entry_start { fail .BadPack { at: cursor } }
-                byte = pack[cursor]
-                cursor += 1u64
-                distance = (distance + 1u64) * 128u64 + (byte & 127u8).to_u64()
+            let distance = 0u64
+            loop {
+                if at >= bytes.len() || distance > offset { fail .BadDelta { at: offset } }
+                byte = bytes[at]
+                at += 1u64
+                distance += (byte & 127u8).to_u64()
+                if byte < 128u8 { break }
+                distance = (distance + 1u64) * 128u64
             }
-            if distance > entry_start { fail .BadDelta { at: entry_start } }
-            base_index = offsets.get(entry_start - distance) catch { NotFound { .. } => fail .BadDelta { at: entry_start } }
+            if distance > offset { fail .BadDelta { at: offset } }
+            base = by_offset.get(offset - distance) catch { NotFound { .. } => fail .BadDelta { at: offset } }
         } else if tag == OBJ_REF_DELTA {
-            if cursor + SHA1_BYTES > pack_end { fail .BadPack { at: cursor } }
-            let base_oid = git.Oid.from_bytes(.Sha1, pack[cursor..cursor + SHA1_BYTES])?
-            base_index = index_by_oid.get(base_oid) catch { NotFound { .. } => fail .BadDelta { at: entry_start } }
-            cursor += SHA1_BYTES
+            if at + SHA1_BYTES > bytes.len() { fail .BadPack { at: offset } }
+            let base_oid = git.Oid.from_bytes(.Sha1, bytes[at..at + SHA1_BYTES])?
+            base = by_oid.get(base_oid) catch { NotFound { .. } => fail .BadDelta { at: offset } }
+            at += SHA1_BYTES
         }
 
-        let data: Vec<u8> = []
-        let options = std.compress.deflate.Options { max_out: size }
-        let inflate = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
-            pack[cursor..pack_end], options, mut scratch, mut data,
-        ) catch { _ => fail .DecompressFailed }
-        if inflate.written != size { fail .BadPack { at: cursor } }
-        cursor += inflate.consumed
+        let data_offset = window.start + at
+        // Load the whole entry at once so its checksum can cover the header too.
+        load(mut window, fd, offset, data_offset - offset + inflated + inflated / 8u64 + 1024u64, end)?
+        let (data, consumed) = inflate_at(mut window, mut scratch, fd, data_offset, inflated, end)?
+        cursor = data_offset + consumed
+        let crc = std.hash.crc32(window.bytes.view_of()[offset - window.start..cursor - window.start])
 
-        let kind = if base_index != object_index {
-            objects[base_index].kind
-        } else {
-            git.ObjectKind.from_pack_type(tag) ?? fail .BadPack { at: entry_start }
+        let kind = if base == index { git.ObjectKind.from_pack_type(tag) ?? fail .BadPack { at: offset } } else { objects[base].kind }
+        if base != index {
+            data = if base >= oldest {
+                git.pack.apply_delta(recent[base].view_of(), data.view_of(), MAX_OBJECT_BYTES)?
+            } else {
+                let again = unpack_again(objects.view_of(), base, mut window, mut scratch, fd, end)?
+                git.pack.apply_delta(again.view_of(), data.view_of(), MAX_OBJECT_BYTES)?
+            }
         }
-        if base_index != object_index {
-            data = git.pack.apply_delta(objects[base_index].data.view_of(), data.view_of(), MAX_INFLATED_BYTES)?
-        }
-        total_inflated += data.len()
-        if total_inflated > MAX_INFLATED_BYTES { fail .ObjectTooLarge { size: total_inflated } }
-
         let oid = git.Oid.hash_object(.Sha1, kind, data.view_of())
-        fanout[oid.byte(0).to_u64()] += 1u32
-        offsets.insert(entry_start, object_index)
-        index_by_oid.insert(oid, object_index)
-        entries.push(PackIndexEntry {
-            oid: oid,
-            offset: entry_start.to_u32(),
-            crc: std.hash.crc32(pack[entry_start..cursor]),
-        })
-        objects.push(git.object.Object { kind: kind, data: move data })
-    }
-    if cursor != pack_end { fail .BadPack { at: cursor } }
+        if kind is .Tree {
+            for entry in git.object.parse_tree(.Sha1, data.view_of())?.entries {
+                // Skip folders, and submodules, which live in other repositories.
+                if !entry.is_dir() && (entry.mode & 0xF000u32) != 0xE000u32 { let _ = mentioned.insert(entry.oid) }
+            }
+        }
+        by_offset.insert(offset, index)
+        by_oid.insert(oid, index)
+        objects.push(PackedObject { oid: oid, kind: kind, crc: crc, offset: offset, data_offset: data_offset, size: inflated, base: base })
 
-    // idx v2: magic, version, fanout, sorted OIDs, CRCs, 32-bit offsets, checksums.
-    entries.sort_by { a, b => a.oid.cmp(b.oid) }
+        recent_bytes += data.len()
+        recent.push(move data)
+        while recent_bytes > RECENT_OBJECT_BYTES && oldest < index {
+            recent_bytes -= recent[oldest].len()
+            recent[oldest] = []
+            oldest += 1u64
+        }
+    }
+    if cursor != end { fail .BadPack { at: cursor } }
+
+    let missing_files: Vec<str> = []
+    for oid in mentioned.items_view() {
+        if !by_oid.contains(oid) { missing_files.push(oid.to_hex()) }
+    }
+    PackContents { objects: objects, missing_files: missing_files }
+}
+
+// ---------------------------------------------------------------------------
+// Writing the final pack and index
+// ---------------------------------------------------------------------------
+
+/// Joins complete packs into one. Deltas refer to nearby positions, so entries copy unchanged.
+pub fn join_packs(parts: [str], path: str) needs { std.sys.Fs, Page } fails { git.Error, std.sys.IoError } {
+    let count = 0u32
+    for part in parts {
+        let fd = std.sys.Fs.open(part, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let header = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0u64, PACK_HEADER_BYTES, mut header)?
+        count += git.pack.validate_pack_header(.Sha1, header.view_of(), std.sys.Fs.size(fd)?)?
+    }
+    let out = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    let hash = std.crypto.Sha1.new()
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("PACK")
+    buffer.push_u32_be(2u32)
+    buffer.push_u32_be(count)
+    hash.update(buffer.view_of())
+    std.sys.Fs.write_all(out, buffer.view_of())?
+    for part in parts {
+        let fd = std.sys.Fs.open(part, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let end = std.sys.Fs.size(fd)? - SHA1_BYTES
+        let at = PACK_HEADER_BYTES
+        while at < end {
+            Page.let_page_update()
+            buffer.clear()
+            let read = std.sys.Fs.read_at(fd, at, std.num.min(READ_BYTES, end - at), mut buffer)?
+            if read == 0u64 { fail .BadPack { at: at } }
+            hash.update(buffer.view_of())
+            std.sys.Fs.write_all(out, buffer.view_of())?
+            at += read
+        }
+    }
+    std.sys.Fs.write_all(out, hash.finish())?
+    std.sys.Fs.sync(out, .Ordered)?
+}
+
+/// Writes a version 2 index: counts by first byte, sorted hashes, checksums and offsets.
+pub fn write_pack_index(pack: str, path: str) needs { std.sys.Fs, Page } fails { git.Error, std.sys.IoError } {
+    let objects = read_pack(pack)?.objects
+    objects.sort_by { a, b => a.oid.cmp(b.oid) }
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xff744f63u32)
     out.push_u32_be(2u32)
-    let cumulative: u32 = 0u32
-    for j in 0..256u64 {
-        cumulative += fanout[j]
-        out.push_u32_be(cumulative)
+    let fanout: [u32; 256] = [0; 256]
+    for object in objects { fanout[object.oid.byte(0).to_u64()] += 1u32 }
+    let total = 0u32
+    for i in 0..256u64 {
+        total += fanout[i]
+        out.push_u32_be(total)
     }
-    for entry in entries {
-        for j in 0..SHA1_BYTES { out.push_byte(entry.oid.byte(j)) }
+    for object in objects {
+        for i in 0..SHA1_BYTES { out.push_byte(object.oid.byte(i)) }
     }
-    for entry in entries { out.push_u32_be(entry.crc) }
-    for entry in entries { out.push_u32_be(entry.offset) }
-    out.push_bytes(checksum)
-    out.push_bytes(sha1_digest(out.view_of()))
-    out.into_vec()
+    for object in objects { out.push_u32_be(object.crc) }
+    for object in objects {
+        if object.offset > MAX_PACK_OFFSET { fail .ObjectTooLarge { size: object.offset } }
+        out.push_u32_be(object.offset.to_u32())
+    }
+    // Then the pack's own checksum, and one for this index.
+    let fd = std.sys.Fs.open(pack, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, std.sys.Fs.size(fd)? - SHA1_BYTES, SHA1_BYTES, mut out)?
+    let hash = std.crypto.Sha1.new()
+    hash.update(out.view_of())
+    out.push_bytes(hash.finish())
+    std.sys.Fs.write(path, out.into_vec())?
 }

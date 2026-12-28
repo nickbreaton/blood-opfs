@@ -8,6 +8,9 @@ pub enum Msg {
     UrlInput
     Clone
     CloneBlood
+    ResumeClone(u32)
+    CloseClone(u32)
+    DismissStatus
     SelectRepo
     Files
     Remove
@@ -23,25 +26,13 @@ pub enum Msg {
     CheckoutCommit(u64)
 }
 
-/// Each timer resumes exactly one operation, carrying only its inputs.
-pub enum Work {
-    Idle
-    Download(str, str)
-    Index(str, str, DownloadedPack)
-}
-
-priv fn cloning(state: AppState) -> bool {
-    match state.work {
-        .Idle => false,
-        _ => true,
-    }
-}
-
 /// A DOM event can request one local operation. The event loop consumes it before
-/// sending the patch, separately from the longer-lived clone timer state.
+/// sending the patch.
 pub enum RepoAction {
     None
     Clone(str)
+    ResumeClone(u32)
+    CloseClone(u32)
     Select(str)
     Read(str)
     List(u64)
@@ -62,7 +53,11 @@ pub struct AppState {
     pub current_id: str = "",
     pub url: str = "",
     pub checkout_hash: str = "",
+    /// A message to show in a toast, and the repository it is about.
     pub status: str = "",
+    pub status_repo: str = "",
+    /// Counts messages, so an old timer cannot close a newer one.
+    pub status_number: u32 = 0u32,
     pub notice: str = "",
     pub history_open: bool = false,
     /// True on mobile when the tree is showing instead of the preview pane.
@@ -71,8 +66,9 @@ pub struct AppState {
     pub active_path: str = "",
     pub preview: Preview = Preview.none(),
     pub preview_size: u64 = 0u64,
-    pub next_id: u64 = 1u64,
-    pub work: Work = .Idle,
+    /// Number of the next clone.
+    pub next_id: u32 = 1u32,
+    pub clones: Vec<CloneJob> = [],
     pub confirming_removal: bool = false,
 }
 
@@ -86,6 +82,19 @@ pub fn initialize(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.
         let id = state.repos[index].id.clone()
         show_repo(mut state, id, mut cmds)
     }
+    resume_saved_clones(mut state, mut cmds)
+}
+
+const MESSAGE_MS: u32 = 5000u32
+/// Message timers count up from here. Clone timers use the clone's number.
+const FIRST_MESSAGE_TIMER: u32 = 0x8000_0000u32
+
+/// Shows a toast that closes by itself.
+priv fn show_message(mut state: AppState, repo: str, message: str, mut cmds: web.Cmds<Msg>) {
+    state.status_number += 1u32
+    state.status_repo = repo.clone()
+    state.status = message.clone()
+    cmds.timeout(FIRST_MESSAGE_TIMER + state.status_number, MESSAGE_MS)
 }
 
 /// UI-only changes render immediately. Repository actions defer rendering
@@ -97,13 +106,23 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .Clone | .CloneBlood => {
-            if cloning(state) { return false }
-            if message == .CloneBlood { state.url = "https://github.com/anomalyco/blood.git" }
-            state.action = .Clone(state.url.clone())
+            let blood = "https://github.com/anomalyco/blood.git"
+            state.action = .Clone(if message == .CloneBlood { blood } else { state.url.clone() })
             false
         }
+        .ResumeClone(number) => {
+            state.action = .ResumeClone(number)
+            false
+        }
+        .CloseClone(number) => {
+            state.action = .CloseClone(number)
+            false
+        }
+        .DismissStatus => {
+            state.status = ""
+            true
+        }
         .SelectRepo => {
-            if cloning(state) { return false }
             state.action = .Select(event.value.clone())
             false
         }
@@ -113,7 +132,7 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .Remove => {
-            if cloning(state) || state.current_id.is_empty() { return false }
+            if state.current_id.is_empty() { return false }
             state.confirming_removal = true
             true
         }
@@ -135,7 +154,6 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .OpenFile(index) => {
-            if cloning(state) { return false }
             state.action = .Read(state.tree[index].path.clone())
             false
         }
@@ -145,7 +163,6 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             false
         }
         .History => {
-            if cloning(state) { return false }
             state.action = .History
             false
         }
@@ -158,7 +175,6 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             true
         }
         .CheckoutSubmit => {
-            if cloning(state) { return false }
             let hash = std.text.ascii_lower_str(state.checkout_hash.trim().clone())
             if !is_commit_hash_prefix(hash) {
                 state.notice = "Enter 4–40 hexadecimal characters."
@@ -168,7 +184,6 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
             false
         }
         .CheckoutCommit(index) => {
-            if cloning(state) { return false }
             let repo_idx = current_index(state) ?? return false
             if index >= state.repos[repo_idx].commits.len() { return false }
             let oid = state.repos[repo_idx].commits[index].oid.clone()
@@ -178,13 +193,15 @@ pub fn on(mut state: AppState, move message: Msg, event: web.Event, mut cmds: we
     }
 }
 
-priv fn run_action(mut state: AppState, move action: RepoAction, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn run_action(mut state: AppState, move action: RepoAction, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Http, Page } {
     match action {
         .None => (),
         .Clone(url) => start_clone(mut state, url, mut cmds),
+        .ResumeClone(number) => resume_clone(mut state, number, mut cmds),
+        .CloseClone(number) => close_clone(mut state, number),
         .Select(id) => show_repo(mut state, id, mut cmds),
         .Read(path) => show_file(mut state, path, mut cmds),
-        .List(index) => open_folder(mut state, index),
+        .List(index) => open_folder(mut state, index, mut cmds),
         .Delete => delete_current_repo(mut state, mut cmds),
         .History => open_history(mut state),
         .Checkout(revision) => checkout_revision(mut state, revision, mut cmds),
@@ -204,10 +221,12 @@ pub fn notify(mut state: AppState, event: web.HostEvent, mut cmds: web.Cmds<Msg>
             }
             false
         }
-        .Timeout(id) if id == WORK_TIMER_ID => {
-            resume_work(mut state, mut cmds)
+        .Timeout(id) if id >= FIRST_MESSAGE_TIMER => {
+            if id != FIRST_MESSAGE_TIMER + state.status_number { return false }
+            state.status = ""
             true
         }
+        .Timeout(number) => update_clone(mut state, number, .Timer, mut cmds),
         _ => false,
     }
 }

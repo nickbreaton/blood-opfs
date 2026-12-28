@@ -103,51 +103,12 @@ pub fn repo_name_from_url(url: str) -> str {
     path[start..trimmed_end].clone()
 }
 
-// ---------------------------------------------------------------------------
-// Shallow metadata and pack import
-// ---------------------------------------------------------------------------
-
-priv fn write_shallow_file(id: str, oids: Vec<str>) -> bool needs { std.sys.Fs } {
-    let directory = "$id/git"
-    std.sys.Fs.make_dir_all(directory) catch { std.sys.IoError { .. } => return false }
-    let out = std.bytes.Bytes.new()
-    for oid in oids {
-        out.push_str(oid)
-        out.push_byte('\n')
-    }
-    std.sys.Fs.write("$directory/shallow", std.bytes.Bytes.into_vec(out)) catch { std.sys.IoError { .. } => return false }
-    true
-}
-
-/// The caller owns a new directory and removes it on any clone failure.
-pub fn finish_clone(id: str, download: DownloadedPack) -> std.Result<GitSnapshot, str> needs { std.sys.Fs, Page } {
-    let base = "$id/git"
-    let tip = download.tip.clone()
-    let branch = download.branch.clone()
-    if !write_shallow_file(id, download.shallow) {
-        return .Err("Could not record shallow history.")
-    }
-    try {
-        import_repo_pack(base, tip, download.pack.view_of())?
-        if !write_origin_refs(base, tip, branch) {
-            return .Err("Could not record remote branch.")
-        }
-        let repo = git.open_bare(base)?
-        let store = git.object.Store.open(repo)?
-        let oid = git.Oid.parse(tip)?
-        .Ok(GitSnapshot {
-            sha: tip.clone(), tip: tip.clone(), branch: branch.clone(),
-            commits: load_history(mut store, oid)?,
-        })
-    } catch {
-        git.Error.BadPack { .. } => .Err("Blood Git failed: malformed pack."),
-        git.Error.BadDelta { .. } => .Err("Blood Git failed: malformed delta."),
-        git.Error.DecompressFailed => .Err("Blood Git failed: could not decompress objects."),
-        git.Error.ChecksumMismatch => .Err("Blood Git failed: checksum mismatch."),
-        git.Error.ObjectTooLarge { .. } => .Err("Blood Git failed: repository is too large for the preview."),
-        std.sys.IoError { .. } => .Err("Blood Git failed: filesystem error."),
-        e => .Err(std.text.show(e)),
-    }
+/// Lists the oldest commits we have, so Git does not look for their parents.
+priv fn write_shallow_file(id: str, oids: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$id/git")?
+    let text = ""
+    for oid in oids { text.push("$oid\n") }
+    std.sys.Fs.write("$id/git/shallow", std.bytes.of_str(text))?
 }
 
 // ---------------------------------------------------------------------------

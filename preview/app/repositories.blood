@@ -12,6 +12,11 @@ priv fn find_repo_index(state: AppState, id: str) -> Option<u64> {
     .None
 }
 
+priv fn current_repo_name(state: AppState) -> str {
+    let index = current_index(state) ?? return ""
+    state.repos[index].name.clone()
+}
+
 priv fn prefix_text(text: str, length: u64) -> str {
     if text.len() <= length { text.clone() } else { text[0..length].clone() }
 }
@@ -41,24 +46,27 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
         state.current_id = id.clone()
         let _ = save_repo_config(state.repos[found_idx], true)
     }
+    // Dialogs are about the repository that was open before.
+    state.confirming_removal = false
+    state.history_open = false
     state.browse = true
     state.status = ""
     close_file(mut state, mut cmds)
     scroll_tree_to_top(mut cmds)
     state.tree = []
-    reload_tree(mut state)
+    reload_tree(mut state, mut cmds)
 }
 
 /// Reads the top level, then every folder that was already open.
-priv fn reload_tree(mut state: AppState) needs { std.sys.Fs } {
+priv fn reload_tree(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     let old = std.mem.replace(mut state.tree, [TreeItem { name: "", path: "", is_dir: true }])
-    open_folder(mut state, 0u64)
+    open_folder(mut state, 0u64, mut cmds)
     // Parents always come before their children.
     for folder in old {
         if !folder.loaded { continue }
         for i in 1..state.tree.len() {
             if state.tree[i].is_dir && state.tree[i].path == folder.path {
-                open_folder(mut state, i)
+                open_folder(mut state, i, mut cmds)
                 break
             }
         }
@@ -66,12 +74,13 @@ priv fn reload_tree(mut state: AppState) needs { std.sys.Fs } {
 }
 
 /// Reads a folder's children the first time it opens. The top level is `tree[0]`.
-priv fn open_folder(mut state: AppState, index: u64) needs { std.sys.Fs } {
+priv fn open_folder(mut state: AppState, index: u64, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
     state.tree_revision += 1u64
     let children = match read_directory(state.current_id, state.tree[index].path) {
         .Ok(value) => value,
         .Err(message) => {
-            state.status = message
+            let name = current_repo_name(state)
+            show_message(mut state, name, message, mut cmds)
             return
         }
     }
@@ -112,7 +121,7 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
     state.history_open = false
     state.notice = ""
     state.status = ""
-    reload_tree(mut state)
+    reload_tree(mut state, mut cmds)
     let path = state.active_path.clone()
     if path.is_empty() { return }
     let browse = state.browse

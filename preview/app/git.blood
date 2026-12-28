@@ -1,4 +1,4 @@
-/// Operations on a bare repository. Only clone needs the pack writer in pack.blood.
+/// Operations on a bare repository. Only clone writes packs, in pack.blood.
 namespace viewer
 
 const MAX_HISTORY_COMMITS: u64 = 500u64
@@ -84,17 +84,12 @@ priv fn origin_branch(repo: git.Repo) -> str needs { std.sys.Fs } fails { git.Er
 }
 
 /// Writes the fetched tip as a standard remote-tracking ref plus `origin/HEAD`.
-pub fn write_origin_refs(base: str, tip: str, branch: str) -> bool needs { std.sys.Fs } {
-    let tip_bytes = std.bytes.of_str(tip)
-    let .Some(tip_oid) = git.Oid.try_from_hex(tip_bytes.view_of()) else { return false }
-    if branch.is_empty() || !git.refs.is_safe_ref_name("refs/remotes/origin/${branch}") { return false }
-    let ref_path = "${base}/refs/remotes/origin/${branch}"
-    let parent = parent_directory(ref_path)
-    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return false }
-    std.sys.Fs.write(ref_path, std.bytes.of_str("${tip_oid.to_hex()}\n")) catch { std.sys.IoError { .. } => return false }
-    let head_path = "$base/$ORIGIN_HEAD_REF"
-    std.sys.Fs.write(head_path, std.bytes.of_str("ref: refs/remotes/origin/${branch}\n")) catch { std.sys.IoError { .. } => return false }
-    true
+pub fn write_origin_refs(base: str, tip: str, branch: str) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let ref = "$ORIGIN_REF_PREFIX$branch"
+    if !git.refs.is_safe_ref_name(ref) { fail .BadRevSpec }
+    std.sys.Fs.make_dir_all(parent_directory("$base/$ref"))?
+    write_ref_file(base, ref, "$tip\n")?
+    write_ref_file(base, ORIGIN_HEAD_REF, "ref: $ref\n")?
 }
 
 priv fn parent_directory(path: str) -> str {

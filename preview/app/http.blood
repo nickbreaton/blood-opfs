@@ -1,101 +1,57 @@
-/// Git Smart HTTP v0 transport: one branch, self-contained SHA-1 pack, no thin-pack.
-/// The browser fetch lives behind the JSPI host service; discovery, pkt-line parsing,
-/// shallow metadata, and pack extraction are Blood.
+/// Git Smart HTTP v0. Replies arrive as events, so several repositories can download
+/// at once while the page stays usable. Packs go straight into files.
 namespace viewer
 
 const CORS_PROXY_PREFIX: str = "https://cors.isomorphic-git.org/"
-const MAX_DOWNLOAD_BYTES: u64 = 100663296u64
 const SHA1_HEX_LENGTH: u64 = 40u64
 
+/// Event kinds app.js uses for replies. Blood Web's own kinds are much lower.
+const HTTP_CHUNK: u32 = 1001u32
+/// The payload is empty after a complete reply. Otherwise it is an HTTP status, or 0.
+const HTTP_END: u32 = 1002u32
+
 /// `web.Cmds.fetch` replies with decoded text after the download ends. Git packs are
-/// binary and need progress and a size limit, so Blood pulls raw chunks here.
+/// binary and can be larger than memory, so this sends raw chunks instead.
 priv shareable extern service Http {
-    fn request(url: [u8], options: [u8], body: [u8]) -> i64 = "view_http_request"
-    fn next() -> i64 = "view_http_next"
-    fn cancel() = "view_http_cancel"
-    fn progress(message: [u8]) = "view_progress"
-    fn length() -> i64 = "view_http_length"
-    fn take(mut out: [u8]) = "view_http_take"
+    /// Starts a request and asks for its first chunk. Events carry the same id.
+    fn start(id: u32, url: [u8], options: [u8], body: [u8]) = "view_http_start"
+    /// Asks for the next chunk, once the last one is saved.
+    fn read(id: u32) = "view_http_read"
+    fn cancel(id: u32) = "view_http_cancel"
 }
 
-/// A fetched pack plus the ref/shallow metadata from the upload-pack response.
-pub struct DownloadedPack {
-    pub pack: Vec<u8>,
+/// Decides what happens after a clone stops.
+@derive(Eq, Copy)
+pub enum StopReason {
+    /// Keep trying until the server can be reached.
+    Offline
+    /// Try again a few times.
+    Interrupted
+    /// Keep the finished downloads, but wait for the user.
+    Storage
+    /// Delete the downloads. Continuing would fail the same way.
+    Failed
+}
+
+pub struct CloneStopped {
+    pub message: str,
+    pub reason: StopReason,
+}
+
+priv fn interrupted(message: str) -> CloneStopped { CloneStopped { message: message.clone(), reason: .Interrupted } }
+
+priv fn failed(message: str) -> CloneStopped { CloneStopped { message: message.clone(), reason: .Failed } }
+
+/// The default branch, and what the server lets us ask for.
+pub struct RemoteBranch {
     pub tip: str,
-    pub branch: str,
-    pub shallow: Vec<str>,
-}
-
-priv struct HttpReply {
-    pub status: i64,
-    pub body: Vec<u8>,
-}
-
-priv struct RefAdvertisement {
-    pub tip: str,
-    pub branch: str,
-}
-
-priv struct PackStream {
-    pub pack: Vec<u8>,
-    pub shallow: Vec<str>,
+    pub name: str,
+    /// The server can leave files out of a pack and send them by hash later.
+    pub separate_files: bool,
 }
 
 // ---------------------------------------------------------------------------
-// Host HTTP bridge
-// ---------------------------------------------------------------------------
-
-priv fn transfer_size(size: u64) -> str {
-    if size < 1024u64 { return "$size B" }
-    let unit = if size < 1048576u64 { 1024u64 } else { 1048576u64 }
-    let label = if unit == 1024u64 { "KiB" } else { "MiB" }
-    let tenths = (size * 10u64 + unit / 2u64) / unit
-    "${tenths / 10u64}.${tenths % 10u64} $label"
-}
-
-/// Report transfer progress while the UI waits for the pack.
-priv fn report_progress(loaded: u64, total: u64) needs { Http } {
-    let message = " · ${transfer_size(loaded)}"
-    if total >= loaded {
-        message = "$message / ${transfer_size(total)} (${loaded * 100u64 / total}%)"
-    }
-    Http.progress(std.bytes.of_str(message).view_of())
-}
-
-priv fn http_call(url: str, options: str, body: Vec<u8>) -> std.Result<HttpReply, str> needs { Http } {
-    let status = Http.request(std.bytes.of_str(url).view_of(), std.bytes.of_str(options).view_of(), body.view_of())
-    if status < 0i64 { return .Err("Could not reach the Git server.") }
-    if status != 200i64 {
-        Http.cancel()
-        return .Ok(HttpReply { status: status, body: [] })
-    }
-
-    let total = Http.length().to_u64()
-    let bytes = std.bytes.Bytes.new()
-    let loaded = 0u64
-    let next_report = 65536u64
-    loop {
-        let length = Http.next()
-        if length < 0i64 { return .Err("Download interrupted.") }
-        if length == 0i64 { break }
-        let end = loaded + length.to_u64()
-        if end > MAX_DOWNLOAD_BYTES {
-            Http.cancel()
-            return .Err("Download exceeds the 96 MiB preview limit.")
-        }
-        bytes.resize(end, 0u8)
-        Http.take(mut bytes.slice_mut(loaded, end))
-        loaded = end
-        if loaded >= next_report {
-            report_progress(loaded, total)
-            next_report = loaded + 524288u64
-        }
-    }
-    .Ok(HttpReply { status: status, body: bytes.into_vec() })
-}
-
-// ---------------------------------------------------------------------------
-// pkt-line and ref advertisement helpers
+// Git text lines and the branch list
 // ---------------------------------------------------------------------------
 
 priv fn valid_oid(text: str) -> bool {
@@ -140,113 +96,134 @@ priv fn packet_length(bytes: [u8], at: u64) -> i32 {
     length
 }
 
-priv fn parse_ref_advertisement(refs: str) -> std.Result<RefAdvertisement, str> {
-    let head_pos = find_text(refs, " HEAD\x00") ?? return .Err("Expected a public SHA-1 repository with a default branch.")
-    if head_pos < SHA1_HEX_LENGTH { return .Err("Expected a public SHA-1 repository with a default branch.") }
-    let head = refs[head_pos - SHA1_HEX_LENGTH..head_pos].clone()
-    if !valid_oid(head) { return .Err("Expected a public SHA-1 repository with a default branch.") }
-
-    let branch = ""
-    let marker = "symref=HEAD:refs/heads/"
-    match find_text(refs, marker) {
-        .Some(at) => {
-            let start = at + marker.len()
-            let end = start
-            while end < refs.len() {
-                let byte = refs.byte(end)
-                if byte == ' ' || byte == '\n' || byte == '\r' || byte == '\x00' || byte == '\t' { break }
-                end += 1u64
-            }
-            if end > start { branch = refs[start..end].clone() }
-        }
-        .None => (),
+priv fn parse_remote_branch(refs: str) -> Option<RemoteBranch> {
+    let at = find_text(refs, " HEAD\x00")?
+    if at < SHA1_HEX_LENGTH { return .None }
+    let tip = refs[at - SHA1_HEX_LENGTH..at].clone()
+    if !valid_oid(tip) { return .None }
+    // The server lists its features on the same line, separated by spaces.
+    let line_end = refs.find_from("\n", at) ?? refs.len()
+    let name = ""
+    let filter = false
+    let by_hash = false
+    let features = refs[at + 6u64..line_end].clone()
+    for feature in features.split(" ") {
+        if feature.starts_with("symref=HEAD:refs/heads/") { name = feature[23..feature.len()].clone() }
+        if feature == "filter" { filter = true }
+        if feature == "allow-reachable-sha1-in-want" || feature == "allow-any-sha1-in-want" { by_hash = true }
     }
-    if branch.is_empty() { return .Err("Remote has no default branch.") }
-    .Ok(RefAdvertisement { tip: head, branch: branch })
+    if name.is_empty() { return .None }
+    .Some(RemoteBranch { tip: tip, name: name, separate_files: filter && by_hash })
 }
 
 // ---------------------------------------------------------------------------
-// Upload-pack request and response parsing
+// Requests
 // ---------------------------------------------------------------------------
 
-priv fn build_upload_pack_request(tip: str, depth: u64) -> str {
-    let want = packet_line("want ${tip} ofs-delta\n")
-    let deepen = packet_line("deepen ${depth}\n")
-    let done = packet_line("done\n")
-    "${want}${deepen}0000${done}"
+priv fn proxied(url: str) -> str { "$CORS_PROXY_PREFIX${url[8u64..url.len()]}" }
+
+pub fn request_branches(id: u32, url: str) needs { Http } {
+    Http.start(id, std.bytes.of_str("${proxied(url)}/info/refs?service=git-upload-pack").view_of(), std.bytes.of_str("{\"credentials\":\"omit\"}").view_of(), std.bytes.of_str("").view_of())
 }
 
-priv fn shallow_oid_from_line(line: str) -> Option<str> {
-    if !line.starts_with("shallow ") { return .None }
-    let oid = line[8u64..line.len()].trim()
-    if oid.len() == SHA1_HEX_LENGTH && valid_oid(oid) { return .Some(oid.clone()) }
-    .None
-}
-
-/// Scans upload-pack pkt-lines until the raw `PACK` stream starts, collecting shallow
-/// boundary OIDs advertised before it.
-priv fn parse_pack_stream(bytes: [u8]) -> std.Result<PackStream, str> {
-    let size = bytes.len()
-    let shallow: Vec<str> = []
-    let at: u64 = 0u64
-    while at + 4u64 <= size {
-        if bytes[at] == 'P' && bytes[at + 1u64] == 'A' && bytes[at + 2u64] == 'C' && bytes[at + 3u64] == 'K' {
-            let pack = std.bytes.Bytes.new()
-            pack.push_bytes(bytes[at..size])
-            return .Ok(PackStream { pack: pack.into_vec(), shallow: shallow })
-        }
-        let length = packet_length(bytes, at)
-        if length < 0 { break }
-        if length > 4 {
-            let end = at + length.to_u64()
-            if end > size { break }
-            let line = std.text.from_utf8_lossy(bytes[at + 4u64..end])
-            if shallow_oid_from_line(line) is .Some(oid) { shallow.push(oid) }
-        }
-        let step: u64 = if length == 0 { 4u64 } else {
-            if length < 4 { break }
-            length.to_u64()
-        }
-        if at + step > size { break }
-        at = at + step
-    }
-    .Err("Remote did not return a Git pack")
-}
-
-/// Fetches a shallow pack for one branch and returns the pack plus its metadata.
-pub fn download_remote_pack(url: str, depth: u64) -> std.Result<DownloadedPack, str> needs { Http } {
-    if !url.starts_with("https://") { return .Err("Expected an HTTPS Git URL.") }
-    let remote = "${CORS_PROXY_PREFIX}${url[8u64..url.len()]}"
-
-    let empty: Vec<u8> = []
-    let discovery = match http_call("${remote}/info/refs?service=git-upload-pack", "{\"credentials\":\"omit\"}", empty) {
-        .Ok(value) => value,
-        .Err(message) => return .Err(message),
-    }
-    if discovery.status != 200i64 { return .Err("Could not discover remote refs: ${discovery.status}") }
-    let refs = std.text.from_utf8_lossy(discovery.body.view_of())
-    let advertisement = match parse_ref_advertisement(refs) {
-        .Ok(value) => value,
-        .Err(message) => return .Err(message),
-    }
-
-    // upload-pack sends a compressed object pack, not a file manifest, so progress is
-    // measured in bytes as Blood reads each chunk.
+pub fn request_pack(id: u32, url: str, request: str) needs { Http } {
     let options = "{\"method\":\"POST\",\"credentials\":\"omit\",\"headers\":{\"Content-Type\":\"application/x-git-upload-pack-request\",\"Accept\":\"application/x-git-upload-pack-result\"}}"
-    let upload_body = std.bytes.of_str(build_upload_pack_request(advertisement.tip, depth))
-    let upload = match http_call("${remote}/git-upload-pack", options, upload_body) {
-        .Ok(value) => value,
-        .Err(message) => return .Err(message),
+    Http.start(id, std.bytes.of_str("${proxied(url)}/git-upload-pack").view_of(), std.bytes.of_str(options).view_of(), std.bytes.of_str(request).view_of())
+}
+
+/// Asks for recent commits and their folders, without file contents if possible.
+pub fn history_request(branch: CloneRequest, depth: u64) -> str {
+    let filter = branch.separate_files
+    let features = if filter { "ofs-delta shallow filter" } else { "ofs-delta shallow" }
+    let lines = "${packet_line("want ${branch.tip} $features\n")}${packet_line("deepen $depth\n")}"
+    if filter { lines.push(packet_line("filter blob:none\n")) }
+    "${lines}0000${packet_line("done\n")}"
+}
+
+/// Asks for the contents of specific files.
+pub fn files_request(hashes: [str]) -> str {
+    let lines = ""
+    for i in 0..hashes.len() {
+        let features = if i == 0u64 { " ofs-delta" } else { "" }
+        lines.push(packet_line("want ${hashes[i]}$features\n"))
     }
-    if upload.status != 200i64 { return .Err("Download failed: ${upload.status}") }
-    let stream = match parse_pack_stream(upload.body.view_of()) {
-        .Ok(value) => value,
-        .Err(message) => return .Err(message),
+    "${lines}0000${packet_line("done\n")}"
+}
+
+/// A reply that is still arriving.
+pub struct Download {
+    pub received: u64 = 0u64,
+    /// The whole branch list, or the text before a pack.
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The oldest commits in the pack, listed before it.
+    pub shallow: Vec<str> = [],
+    /// The open file, once the pack begins.
+    file: Option<i32> = .None,
+    hash: std.crypto.Sha1 = std.crypto.Sha1.new(),
+    /// The last 20 bytes are the SHA-1 of everything before them, so always hold 20 back.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Saves one chunk of a pack to `path`.
+pub fn save_chunk(mut download: Download, chunk: [u8], path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if download.file is .Some(file) { return write_chunk(mut download, file, chunk)? }
+    // Text lines come first. Collect chunks until the pack begins.
+    download.text.push_bytes(chunk)
+    let reply = parse_reply_start(download.text.view_of()) ?? return
+    let file = std.os.into_raw(std.sys.Fs.open(path, .Truncate)?)
+    download.file = .Some(file)
+    download.shallow = reply.shallow
+    let start = download.text.view_of()[reply.pack_start..download.text.len()].to_vec()
+    write_chunk(mut download, file, start)?
+}
+
+priv fn write_chunk(mut download: Download, file: i32, chunk: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(file)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Fs.write_all(fd, chunk)?
+    download.held.push_bytes(chunk)
+    if download.held.len() <= SHA1_BYTES { return }
+    let ready = download.held.len() - SHA1_BYTES
+    download.hash.update(download.held.view_of()[0..ready])
+    let rest = download.held.view_of()[ready..download.held.len()].to_vec()
+    download.held.clear()
+    download.held.push_bytes(rest)
+}
+
+/// Checks that the pack arrived intact, then closes its file.
+pub fn finish_pack(mut download: Download) needs { std.sys.Fs } fails { CloneStopped, std.sys.IoError } {
+    let .Some(file) = download.file else { fail failed("The Git server refused this commit.") }
+    let digest = download.hash.finish()
+    if !std.bytes.eq(download.held.view_of(), digest) { fail interrupted("The download was incomplete.") }
+    download.file = .None
+    std.sys.Fs.close(std.os.from_raw(file))?
+}
+
+/// Closes a file whose download will not finish.
+pub fn abandon_pack(mut download: Download) needs { std.sys.Fs } {
+    if download.file is .Some(file) { std.sys.Fs.close_quiet(std.os.from_raw(file)) }
+    download.file = .None
+}
+
+priv struct ReplyStart {
+    pub shallow: Vec<str>,
+    pub pack_start: u64,
+}
+
+/// Reads the text lines before a pack. None means more bytes are needed.
+priv fn parse_reply_start(bytes: [u8]) -> Option<ReplyStart> {
+    let shallow: Vec<str> = []
+    let at = 0u64
+    while at + 4u64 <= bytes.len() {
+        if bytes[at] == 'P' { return .Some(ReplyStart { shallow: shallow, pack_start: at }) }
+        let length = packet_length(bytes, at)
+        if length < 0 { return .None }
+        // A length of zero separates sections and has no text.
+        let step = if length < 4 { 4u64 } else { length.to_u64() }
+        if at + step > bytes.len() { return .None }
+        let line = std.text.from_utf8_lossy(bytes[at + 4u64..at + step])
+        if line.starts_with("shallow ") { shallow.push(line[8..line.len()].trim().clone()) }
+        at += step
     }
-    .Ok(DownloadedPack {
-        pack: stream.pack,
-        tip: advertisement.tip,
-        branch: advertisement.branch,
-        shallow: stream.shallow,
-    })
+    .None
 }

@@ -46,30 +46,123 @@ priv fn draw_header(state: AppState, mut view: web.View<Msg>) {
     view.attr("autocomplete", "off")
     view.attr("spellcheck", "false")
     view.prop_str("value", state.url.clone())
-    view.bool_attr("disabled", cloning(state))
     view.on_input(Msg.UrlInput)
     view.close()
     let _ = view.open("button")
-    view.bool_attr("disabled", cloning(state) || state.url.trim().is_empty())
+    view.bool_attr("disabled", state.url.trim().is_empty())
     view.text("Clone")
     view.close()
     view.close()
     view.close()
 }
 
-priv fn draw_status(state: AppState, mut view: web.View<Msg>) {
+/// Toasts float over the page: one for each clone, then one for any other message.
+/// The list stays in the page while empty so screen readers notice new ones.
+priv fn draw_toasts(state: AppState, mut view: web.View<Msg>) {
+    let _ = view.open("section")
+    view.id("toasts")
+    view.aria_label("Notifications")
+    view.attr("aria-live", "polite")
+    for job in state.clones { draw_clone_toast(job, mut view) }
+    if !state.status.is_empty() {
+        let _ = view.open("div")
+        view.key("status-${state.status_number}")
+        view.id("status")
+        view.class("toast")
+        draw_toast_text(state.status_repo, state.status, mut view)
+        draw_close_button("Dismiss", Msg.DismissStatus, mut view)
+        view.close()
+    }
+    view.close()
+}
+
+/// Every toast names its repository in small text above the message.
+priv fn draw_toast_text(repo: str, message: str, mut view: web.View<Msg>) {
     let _ = view.open("p")
-    view.id("status")
-    view.role("status")
-    view.bool_attr("hidden", state.status.is_empty())
     let _ = view.open("span")
-    view.id("status-text")
-    view.text(state.status.clone())
+    view.class("eyebrow")
+    view.text(repo)
+    view.close()
+    view.text(message)
+    view.close()
+}
+
+priv fn draw_close_button(label: str, message: Msg, mut view: web.View<Msg>) {
+    let _ = view.open("button")
+    view.class("close")
+    view.aria_label(label)
+    view.on_click(message)
+    view.text("×")
+    view.close()
+}
+
+priv fn draw_clone_toast(job: CloneJob, mut view: web.View<Msg>) {
+    let name = repo_name_from_url(job.url)
+    let _ = view.open("div")
+    view.key("clone-${job.number}")
+    view.class("toast")
+    let message = match job.step {
+        .Connect => "Contacting server…",
+        .Download => if job.parts == 0u64 { "Downloading history…" } else { "Downloading files…" },
+        .Index => "Indexing objects…",
+        .Waiting(reason) | .Stopped(reason) => reason,
+    }
+    draw_toast_text(name, message, mut view)
+    match job.step {
+        .Stopped(_) => {
+            draw_toast_action("Try again", Msg.ResumeClone(job.number), mut view)
+            draw_close_button("Cancel cloning $name", Msg.CloseClone(job.number), mut view)
+        }
+        // Indexing takes a few seconds and cannot stop partway.
+        .Index => draw_clone_progress(job, name, mut view),
+        _ => {
+            draw_close_button("Cancel cloning $name", Msg.CloseClone(job.number), mut view)
+            draw_clone_progress(job, name, mut view)
+        }
+    }
+    view.close()
+}
+
+priv fn draw_toast_action(label: str, message: Msg, mut view: web.View<Msg>) {
+    let _ = view.open("button")
+    view.class("action")
+    view.on_click(message)
+    view.text(label)
+    view.close()
+}
+
+priv fn draw_clone_progress(job: CloneJob, name: str, mut view: web.View<Msg>) {
+    let total = job.files.len()
+    let counting = job.step is .Download && total > 0u64
+    // Without a value the browser shows the bar as indeterminate.
+    let _ = view.open("progress")
+    view.key(if counting { "files" } else { "waiting" })
+    view.aria_label("Cloning $name")
+    if counting {
+        view.attr("max", "$total")
+        view.attr("value", "${files_done(job)}")
+    }
+    view.close()
+    // Screen readers follow the progress bar instead of these numbers.
+    let _ = view.open("div")
+    view.class("detail")
+    view.aria_hidden()
+    let _ = view.open("span")
+    view.text(if total > 0u64 { "${files_done(job)} / $total files" } else { "" })
     view.close()
     let _ = view.open("span")
-    view.id("status-progress")
+    let received = job.saved + job.download.received
+    view.text(if received == 0u64 || job.step is .Connect { "" } else { transfer_size(received) })
     view.close()
     view.close()
+}
+
+priv fn transfer_size(size: u64) -> str {
+    if size < 1024u64 { return "$size B" }
+    let unit = if size < 1048576u64 { 1024u64 } else { 1048576u64 }
+    let label = if unit == 1024u64 { "KiB" } else { "MiB" }
+    let tenths = (size * 10u64 + unit / 2u64) / unit
+    "${tenths / 10u64}.${tenths % 10u64} $label"
 }
 
 priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut view: web.View<Msg>) {
@@ -83,7 +176,6 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
     view.close()
     let _ = view.open("select")
     view.aria_label("Saved repositories")
-    view.bool_attr("disabled", cloning(state))
     view.prop_str("value", state.current_id.clone())
     view.on_change(Msg.SelectRepo)
     for i in 0..state.repos.len() {
@@ -97,7 +189,7 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
     view.id("revision")
     view.aria_label("Commits")
     view.attr("aria-haspopup", "dialog")
-    view.bool_attr("disabled", cloning(state) || !has_repo)
+    view.bool_attr("disabled", !has_repo)
     if has_repo {
         view.title_attr(repo.sha.clone())
         view.text("${prefix_text(repo.sha, 7u64)} ▾")
@@ -108,7 +200,7 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
     view.close()
     let _ = view.open("button")
     view.id("remove")
-    view.bool_attr("disabled", cloning(state) || !has_repo)
+    view.bool_attr("disabled", !has_repo)
     view.on_click(Msg.Remove)
     view.text("Remove")
     view.close()
@@ -225,7 +317,6 @@ priv fn draw_empty_state(state: AppState, visible: bool, mut view: web.View<Msg>
     view.close()
     let _ = view.open("button")
     view.id("clone-blood")
-    view.bool_attr("disabled", cloning(state))
     view.on_click(Msg.CloneBlood)
     view.text("Clone Blood")
     view.close()
@@ -269,7 +360,6 @@ priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut
     view.close()
     let _ = view.open("button")
     view.id("close")
-    view.bool_attr("disabled", cloning(state))
     view.on_click(Msg.CloseHistory)
     view.text("Close")
     view.close()
@@ -284,12 +374,10 @@ priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut
     view.attr("autocapitalize", "none")
     view.attr("spellcheck", "false")
     view.bool_attr("required", true)
-    view.bool_attr("disabled", cloning(state))
     view.prop_str("value", state.checkout_hash.clone())
     view.on_input(Msg.HashInput)
     view.close()
     let _ = view.open("button")
-    view.bool_attr("disabled", cloning(state))
     view.text("Check out")
     view.close()
     view.close()
@@ -317,9 +405,9 @@ pub fn draw(state: AppState, mut view: web.View<Msg>) {
         .None => Manifest.empty(),
     }
     draw_header(state, mut view)
-    draw_status(state, mut view)
     draw_empty_state(state, !has_repo, mut view)
     draw_workspace(state, has_repo, repo, mut view)
     draw_remove_dialog(state, repo, mut view)
+    draw_toasts(state, mut view)
     draw_history_dialog(state, has_repo, repo, mut view)
 }

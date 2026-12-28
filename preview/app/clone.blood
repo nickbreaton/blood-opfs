@@ -1,4 +1,8 @@
-/// Clone one default branch. The two stages share a single timer.
+/// Clones default branches. Each clone moves through its steps as events arrive.
+///
+/// `<id>/download` holds the request and one pack per finished step. Commits and folders
+/// come first, then files in batches. The next step depends only on which packs exist,
+/// so continuing after a refresh is the same as continuing after the previous step.
 namespace viewer
 
 /// Validates and normalizes a public HTTPS clone URL. GitHub shorthand URLs get `.git`.
@@ -29,78 +33,341 @@ priv fn parse_repo_url(input: str) -> std.Result<str, str> {
     .Ok("https://${authority}${trimmed}")
 }
 
-/// Validates a URL, allocates an id, and schedules the clone on the next timer tick
-/// so the busy state can render before the JSPI HTTP call starts.
-priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+/// Number of history levels requested from the default branch at clone time.
+const CLONE_DEPTH: u64 = 10u64
+/// Files per request. Stopping a clone loses at most one unfinished batch.
+const FILES_PER_PART: u64 = 500u64
+/// Interruptions in a row before a clone stops trying.
+const MAX_RETRIES: u32 = 5u32
+const OFFLINE_RETRY_MS: u32 = 5000u32
+
+/// Saved when a clone starts, and removed when it finishes.
+@derive(std.Json)
+pub struct CloneRequest {
+    pub url: str,
+    pub tip: str,
+    pub branch: str,
+    pub separate_files: bool,
+}
+
+pub enum CloneStep {
+    Connect
+    Download
+    Index
+    /// Continues when its timer fires. The message says what happened.
+    Waiting(str)
+    /// Gave up. The message says why, and the toast offers to try again.
+    Stopped(str)
+}
+
+/// One toast on the page.
+pub struct CloneJob {
+    /// Identifies this clone in events. Its folder is `r<number>`.
+    pub number: u32,
+    pub url: str,
+    pub step: CloneStep = .Connect,
+    /// None until the server has told us the newest commit.
+    pub request: Option<CloneRequest> = .None,
+    /// Packs downloaded so far, and their size.
+    pub parts: u64 = 0u64,
+    pub saved: u64 = 0u64,
+    /// Files to download, known once the first pack has arrived.
+    pub files: Vec<str> = [],
+    pub download: Download = Download {},
+    pub retries: u32 = 0u32,
+    /// The open request file. Its lock stops other tabs from resuming this clone too.
+    pub lock: Option<i32> = .None,
+}
+
+pub enum CloneEvent {
+    Chunk(Vec<u8>)
+    /// Empty if the reply is complete.
+    End(str)
+    Timer
+}
+
+pub fn clone_id(number: u32) -> str { "r$number" }
+
+priv fn part_path(number: u32, part: u64) -> str { "r$number/download/part-$part.pack" }
+
+/// The first pack holds commits and folders. Each later one holds a batch of files.
+priv fn part_count(job: CloneJob) -> u64 {
+    1u64 + (job.files.len() + FILES_PER_PART - 1u64) / FILES_PER_PART
+}
+
+pub fn files_done(job: CloneJob) -> u64 {
+    if job.parts == 0u64 { 0u64 } else { std.num.min((job.parts - 1u64) * FILES_PER_PART, job.files.len()) }
+}
+
+priv fn find_clone(state: AppState, number: u32) -> Option<u64> {
+    for i in 0..state.clones.len() {
+        if state.clones[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+/// Resumes clones that a refresh interrupted.
+pub fn resume_saved_clones(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/") catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let text = std.sys.Fs.read_text("${entry.name}/download/request") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if find_repo_index(state, entry.name) is .Some(_) {
+            // This one finished, and only its downloads were left behind.
+            let _ = remove_tree_best_effort("${entry.name}/download")
+            continue
+        }
+        let request = std.json.decode<CloneRequest>(text) catch { std.json.Bad { .. } => continue }
+        let number = std.num.parse_u64(entry.name[1..entry.name.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let job = CloneJob { number: number.to_u32(), url: request.url.clone(), step: .Waiting("Resuming…"), request: .Some(request) }
+        // Another tab is still downloading this one.
+        lock_clone(mut job) catch { std.sys.IoError { .. } => continue }
+        loop {
+            let part = std.sys.Fs.stat(part_path(job.number, job.parts)) catch { std.sys.IoError { .. } => break }
+            job.saved += part.len
+            job.parts += 1u64
+        }
+        cmds.timeout(job.number, 0u32)
+        state.clones.push(move job)
+    }
+}
+
+priv fn lock_clone(mut job: CloneJob) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${clone_id(job.number)}/download/request", .Read)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    job.lock = .Some(std.os.into_raw(move fd))
+}
+
+/// Closing the request file also unlocks it. An open file cannot be deleted.
+priv fn unlock_clone(mut job: CloneJob) needs { std.sys.Fs } {
+    if job.lock is .Some(file) { std.sys.Fs.close_quiet(std.os.from_raw(file)) }
+    job.lock = .None
+}
+
+/// Starts a clone, or continues one of the same URL that stopped.
+priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http, Page } {
     let url = match parse_repo_url(repository_url) {
         .Ok(value) => value,
         .Err(message) => {
-            state.status = message
+            show_message(mut state, "New repository", message, mut cmds)
             return
         }
     }
-    let id = ""
-    loop {
-        id = "r${state.next_id}"
-        state.next_id += 1u64
-        let candidate = id.clone()
-        let exists = std.sys.Fs.exists(candidate) catch {
+    for repo in state.repos {
+        if repo.url != url { continue }
+        let name = repo.name.clone()
+        show_message(mut state, name, "This repository is already cloned.", mut cmds)
+        return
+    }
+    state.status = ""
+    state.url = ""
+    for i in 0..state.clones.len() {
+        if state.clones[i].url != url { continue }
+        // This does nothing if the clone is still running.
+        let number = state.clones[i].number
+        resume_clone(mut state, number, mut cmds)
+        return
+    }
+    while std.sys.Fs.exists(clone_id(state.next_id)) catch { std.sys.IoError { .. } => false } { state.next_id += 1u32 }
+    let job = CloneJob { number: state.next_id, url: url }
+    state.next_id += 1u32
+    next_step(mut job, mut cmds)
+    state.clones.push(move job)
+}
+
+priv fn resume_clone(mut state: AppState, number: u32, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http, Page } {
+    let i = find_clone(state, number) ?? return
+    match state.clones[i].step {
+        .Waiting(_) | .Stopped(_) => (),
+        _ => return,
+    }
+    if state.clones[i].parts > 0u64 && state.clones[i].files.is_empty() {
+        // After a refresh, the first pack tells us which files to ask for.
+        let contents = read_pack(part_path(number, 0u64)) catch {
             std.sys.IoError { .. } => {
-                state.status = "Could not check local storage."
+                stop_clone(mut state.clones[i], "Could not use browser storage.", .Storage, mut cmds)
+                return
+            }
+            e => {
+                stop_clone(mut state.clones[i], "The saved download is damaged: ${std.text.show(e)}", .Failed, mut cmds)
                 return
             }
         }
-        if !exists { break }
+        state.clones[i].files = contents.missing_files
     }
-    state.work = .Download(id, url)
-    state.status = "Fetching objects…"
-    schedule_work(mut cmds)
+    next_step(mut state.clones[i], mut cmds)
 }
 
-/// Number of history levels requested from the default branch at clone time.
-const CLONE_DEPTH: u64 = 10u64
+/// Starts whatever is still missing.
+priv fn next_step(mut job: CloneJob, mut cmds: web.Cmds<Msg>) needs { Http } {
+    job.download = Download {}
+    let .Some(request) = job.request else {
+        job.step = .Connect
+        request_branches(job.number, job.url)
+        return
+    }
+    if job.parts == part_count(job) {
+        // The timer lets the page show this step before the work begins.
+        job.step = .Index
+        cmds.timeout(job.number, 0u32)
+        return
+    }
+    job.step = .Download
+    let body = if job.parts == 0u64 {
+        history_request(request, CLONE_DEPTH)
+    } else {
+        let start = files_done(job)
+        files_request(job.files.view_of()[start..std.num.min(start + FILES_PER_PART, job.files.len())])
+    }
+    request_pack(job.number, job.url, body)
+}
 
-/// Yield between download and indexing so each stage can paint.
-priv fn resume_work(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Http, Page } {
-    let work = std.mem.replace(mut state.work, Work.Idle)
-    match work {
-        .Idle => (),
-        .Download(id, url) => {
-            match download_remote_pack(url, CLONE_DEPTH) {
-                .Ok(pack) => {
-                    state.work = .Index(id, url, pack)
-                    state.status = "Indexing objects…"
-                    schedule_work(mut cmds)
-                }
-                .Err(message) => state.status = message,
+/// Applies one event to its clone. Returns whether the page should redraw.
+pub fn update_clone(mut state: AppState, number: u32, event: CloneEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http, Page } {
+    // The toast may have been closed while this event was on its way.
+    let i = find_clone(state, number) ?? return false
+    try {
+        match event {
+            .Chunk(bytes) => return receive_chunk(mut state.clones[i], bytes)?,
+            .End(problem) => {
+                finish_download(mut state.clones[i], problem)?
+                next_step(mut state.clones[i], mut cmds)
+            }
+            .Timer => {
+                if state.clones[i].step is .Waiting(_) { resume_clone(mut state, number, mut cmds) }
+                // A timer from an earlier wait has nothing left to do.
+                if !(state.clones[i].step is .Index) { return true }
+                let repo = finish_clone(mut state.clones[i])?
+                let id = repo.id.clone()
+                state.repos.insert(0u64, move repo) catch { NotFound { .. } => return false }
+                let _ = state.clones.remove(i) catch { NotFound { .. } => return false }
+                show_repo(mut state, id, mut cmds)
+                show_readme(mut state, mut cmds)
             }
         }
-        .Index(id, url, pack) => install_clone(mut state, id, url, pack, mut cmds),
+    } catch {
+        CloneStopped { message, reason } => stop_clone(mut state.clones[i], message, reason, mut cmds),
+        std.sys.IoError { .. } => stop_clone(mut state.clones[i], "Could not use browser storage.", .Storage, mut cmds),
+        git.Error.ObjectTooLarge { .. } => stop_clone(mut state.clones[i], "This repository is too large for the preview.", .Failed, mut cmds),
+        e => stop_clone(mut state.clones[i], "Blood Git failed: ${std.text.show(e)}", .Failed, mut cmds),
     }
+    true
 }
 
-priv fn install_clone(mut state: AppState, id: str, url: str, pack: DownloadedPack, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs, Page } {
-    let outcome = finish_clone(id, pack)
-    let result = match outcome {
-        .Ok(value) => value,
-        .Err(message) => {
-            let _ = remove_tree_best_effort(id)
-            state.status = message
-            return
-        }
+priv fn receive_chunk(mut job: CloneJob, bytes: Vec<u8>) -> bool needs { std.sys.Fs, Http } fails { std.sys.IoError } {
+    let before = job.download.received
+    job.download.received += bytes.len()
+    if job.step is .Connect {
+        job.download.text.push_bytes(bytes)
+    } else {
+        save_chunk(mut job.download, bytes, "${clone_id(job.number)}/download/incoming")?
     }
+    Http.read(job.number)
+    // Redraw every 256 KiB instead of for every chunk.
+    before / 262144u64 != job.download.received / 262144u64
+}
+
+/// Saves what the finished reply contained.
+priv fn finish_download(mut job: CloneJob, problem: str) needs { std.sys.Fs, Page } fails { CloneStopped, std.sys.IoError, git.Error } {
+    if problem == "0" {
+        if job.download.received > 0u64 { fail interrupted("The download was interrupted.") }
+        fail CloneStopped { message: "Could not reach the Git server.", reason: .Offline }
+    }
+    if !problem.is_empty() { fail interrupted("The Git server replied with error $problem.") }
+    let folder = "${clone_id(job.number)}/download"
+    if job.step is .Connect {
+        let branch = parse_remote_branch(std.text.from_utf8_lossy(job.download.text.view_of()))
+            ?? fail failed("Expected a public SHA-1 repository with a default branch.")
+        let request = CloneRequest { url: job.url.clone(), tip: branch.tip, branch: branch.name, separate_files: branch.separate_files }
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/request", std.bytes.of_str(std.json.encode(request)))?
+        job.request = .Some(request)
+        lock_clone(mut job)?
+        return
+    }
+    // The pack keeps a temporary name until it is checked, so a part that exists is complete.
+    finish_pack(mut job.download)?
+    if job.parts == 0u64 {
+        write_shallow_file(clone_id(job.number), job.download.shallow)?
+        job.files = read_pack("$folder/incoming")?.missing_files
+    }
+    std.sys.Fs.rename("$folder/incoming", part_path(job.number, job.parts))?
+    job.parts += 1u64
+    job.saved += job.download.received
+    job.retries = 0u32
+}
+
+/// Joins and indexes the packs, which makes the folder a repository.
+priv fn finish_clone(mut job: CloneJob) -> Manifest needs { std.sys.Fs, Page } fails { CloneStopped, std.sys.IoError, git.Error } {
+    let .Some(request) = job.request else { fail failed("Nothing was downloaded.") }
+    let id = clone_id(job.number)
+    let base = "$id/git"
+    std.sys.Fs.make_dir_all("$base/objects/pack")?
+    let pack = "$base/objects/pack/pack-${request.tip}"
+    let parts: Vec<str> = []
+    for part in 0..job.parts { parts.push(part_path(job.number, part)) }
+    join_packs(parts.view_of(), "$pack.pack")?
+    write_pack_index("$pack.pack", "$pack.idx")?
+    write_ref_file(base, "HEAD", request.tip)?
+    write_origin_refs(base, request.tip, request.branch)?
+
+    let store = git.object.Store.open(git.open_bare(base)?)?
     let created = Manifest {
-        name: repo_name_from_url(url),
+        name: repo_name_from_url(request.url),
         id: id.clone(),
-        url: url.clone(),
-        branch: result.branch,
+        url: request.url.clone(),
+        branch: request.branch.clone(),
         depth: CLONE_DEPTH,
-        sha: result.sha,
-        tip: result.tip,
-        commits: result.commits,
+        sha: request.tip.clone(),
+        tip: request.tip.clone(),
+        commits: load_history(mut store, git.Oid.parse(request.tip)?)?,
     }
-    state.repos.insert(0u64, move created) catch { NotFound { .. } => return }
-    state.url = ""
-    state.status = ""
-    show_repo(mut state, id, mut cmds)
+    let _ = save_repo_config(created, false)
+    unlock_clone(mut job)
+    let _ = remove_tree_best_effort("$id/download")
+    created
+}
+
+/// Stops the current request, then waits to retry unless that would not help.
+priv fn stop_clone(mut job: CloneJob, message: str, reason: StopReason, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http } {
+    Http.cancel(job.number)
+    abandon_pack(mut job.download)
+    job.download = Download {}
+    if reason == .Failed { delete_downloads(mut job) }
+    // Without a request nothing is saved yet, so show the problem right away.
+    if job.request is .None || reason == .Storage || job.retries == MAX_RETRIES {
+        job.retries = 0u32
+        job.step = .Stopped(message.clone())
+        return
+    }
+    let delay = OFFLINE_RETRY_MS
+    if reason == .Interrupted {
+        // Wait 1, 2, 4, 8, then 16 seconds.
+        delay = 1000u32 << job.retries
+        job.retries += 1u32
+    }
+    job.step = .Waiting("$message Retrying…")
+    cmds.timeout(job.number, delay)
+}
+
+priv fn delete_downloads(mut job: CloneJob) needs { std.sys.Fs } {
+    unlock_clone(mut job)
+    let _ = remove_tree_best_effort(clone_id(job.number))
+    job.request = .None
+    job.parts = 0u64
+    job.saved = 0u64
+    job.files = []
+}
+
+/// Closes a clone's toast, which stops it and deletes its files.
+priv fn close_clone(mut state: AppState, number: u32) needs { std.sys.Fs, Http } {
+    let i = find_clone(state, number) ?? return
+    Http.cancel(number)
+    abandon_pack(mut state.clones[i].download)
+    delete_downloads(mut state.clones[i])
+    let _ = state.clones.remove(i) catch { NotFound { .. } => return }
 }

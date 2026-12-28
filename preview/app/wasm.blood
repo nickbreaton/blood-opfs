@@ -33,11 +33,10 @@ pub fn run() {
         while true {
             let payload = Vec.filled<u8>(Page.next().to_u64(), 0u8)
             Page.take(mut payload)
-            let text = std.text.from_utf8_lossy(payload)
 
             island.ops.clear()
             if Page.kind() == 0u32 {
-                let _ = island.dispatch(Page.id(), text, on, draw, mut unused)
+                let _ = island.dispatch(Page.id(), std.text.from_utf8_lossy(payload), on, draw, mut unused)
                 // The click may have asked for repository work. Do it, then redraw.
                 let action = std.mem.replace(mut island.state.action, RepoAction.None)
                 if action is .None { } else {
@@ -45,9 +44,15 @@ pub fn run() {
                     let _ = island.settle(true, on, draw, mut unused)
                 }
             } else {
-                let event = web.HostEvent.decode(Page.kind(), Page.id(), text)
                 island.cmds.clear()
-                let changed = notify(mut island.state, event, mut island.cmds)
+                let changed = if Page.kind() == HTTP_CHUNK {
+                    update_clone(mut island.state, Page.id(), .Chunk(payload), mut island.cmds)
+                } else if Page.kind() == HTTP_END {
+                    update_clone(mut island.state, Page.id(), .End(std.text.from_utf8_lossy(payload)), mut island.cmds)
+                } else {
+                    let event = web.HostEvent.decode(Page.kind(), Page.id(), std.text.from_utf8_lossy(payload))
+                    notify(mut island.state, event, mut island.cmds)
+                }
                 let _ = island.settle(changed, on, draw, mut unused)
             }
             if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }

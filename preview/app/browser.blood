@@ -1,12 +1,5 @@
 namespace viewer
 
-// We choose this ID and Blood Web echoes it back when the timer fires.
-const WORK_TIMER_ID: u32 = 1u32
-
-priv fn schedule_work(mut cmds: web.Cmds<Msg>) {
-    cmds.timeout(WORK_TIMER_ID, 0u32)
-}
-
 priv shareable extern service Images {
     fn create_url(bytes: [u8], mime: [u8], mut out: [u8]) -> i64 = "view_image_url"
 }

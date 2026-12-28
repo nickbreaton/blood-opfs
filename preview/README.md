@@ -40,10 +40,21 @@ Only the top level is read when a repository opens. The first click on a folder 
 
 ## Follow a clone
 
-[clone.blood](app/clone.blood) schedules two steps so the browser can paint between them.
+[clone.blood](app/clone.blood) downloads a repository in steps, so the browser can paint between them and a stopped clone can continue.
 
-- **Download** uses [http.blood](app/http.blood) to request ten levels of history from the default branch through the public CORS proxy. The server must support shallow Smart HTTP and SHA-1. Blood counts received bytes and stops downloads above 96 MiB. Blood Web's own `Cmds.fetch` decodes the whole reply as text, which would corrupt a binary pack, so the example streams bytes through a small `Http` service instead.
-- **Index** uses [pack.blood](app/pack.blood) to build the index required by the native Git reader. This is seconds of computation, so it calls `Page.let_page_update()` as it goes to let the page paint and scroll. Blood saves the pack, index, refs and shallow boundaries, then opens the repository.
+1. **History:** [http.blood](app/http.blood) asks for the latest ten commits and their folders, without file contents. It goes through a public CORS proxy.
+2. **Files:** [pack.blood](app/pack.blood) reads those folders to find which files are missing. The clone then requests them 500 at a time.
+3. **Index:** the finished packs are joined into one, and Blood writes the index its Git library needs.
+
+Every download streams straight into OPFS, and the last step reads it back a piece at a time. Neither holds a whole pack in memory. Only a single file has to fit.
+
+A pack gets its final name, such as `repositories/<id>/download/part-3.pack`, only after its checksum matches. If the connection drops or you refresh, the clone continues by itself from the first missing part. A file lock stops a second tab from continuing the same clone. Closing the toast stops the clone and deletes its files.
+
+JavaScript sends each downloaded chunk to Blood as an event, so the page stays usable and several repositories can download at once. Blood asks for the next chunk only after saving the last one. Events carry the clone's number.
+
+Some servers cannot send files separately. Those send everything in the first step, so a stopped download starts again. The server must support shallow Smart HTTP and SHA-1.
+
+Blood Web's own `Cmds.fetch` decodes the whole reply as text, which would corrupt a pack, so the example uses a small `Http` service instead. Indexing is one long step, so it calls `Page.let_page_update()` to let the page paint and scroll. Clicks wait until it finishes.
 
 ## What runs in JavaScript?
 
