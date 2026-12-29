@@ -20,20 +20,25 @@ priv layer Example(public_dir: str): http.Exchange needs { std.sys.Fs } {
         if http.unmatched_response(request) is .Some(answer) { return .Reply(answer) }
         if meta.route_id >= 5u32 { return forward_git(request) }
         .Reply(match meta.route_id {
-            0u32 => serve_file(public_dir, "index.html", "text/html; charset=utf-8"),
-            1u32 => serve_file(public_dir, "app.js", "text/javascript; charset=utf-8"),
-            2u32 => serve_file(public_dir, "app.wasm", "application/wasm"),
-            3u32 => serve_file(public_dir, "blood-dom.js", "text/javascript; charset=utf-8"),
-            4u32 => serve_file(public_dir, "opfs.blood.js", "text/javascript; charset=utf-8"),
+            0u32 => serve_file(request, public_dir, "index.html", "text/html; charset=utf-8"),
+            1u32 => serve_file(request, public_dir, "app.js", "text/javascript; charset=utf-8"),
+            2u32 => serve_file(request, public_dir, "app.wasm", "application/wasm"),
+            3u32 => serve_file(request, public_dir, "blood-dom.js", "text/javascript; charset=utf-8"),
+            4u32 => serve_file(request, public_dir, "opfs.blood.js", "text/javascript; charset=utf-8"),
             _ => http.Response.status(404u16),
         })
     }
 }
 
-priv fn serve_file(public_dir: str, filename: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+/// Compresses files when the browser allows it, which more than halves the WASM download.
+priv fn serve_file(request: http.Request, public_dir: str, filename: str, content_type: str) -> http.Response needs { std.sys.Fs } {
     let path = std.path.join_in(std.path.host_flavor(), public_dir, filename)
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return http.Response.status(404u16) }
-    http.Response.bytes(200u16, bytes).with_content_type(content_type)
+    let gzip = (request.header("Accept-Encoding") ?? "").contains("gzip")
+    let response = http.Response.bytes(200u16, if gzip { std.compress.gzip.compress(bytes) } else { bytes })
+        .with_content_type(content_type)
+        .with_header("Vary", "Accept-Encoding")
+    if gzip { response.with_header("Content-Encoding", "gzip") } else { response }
 }
 
 /// Git servers do not allow requests from other websites' pages, so the page asks this server.
