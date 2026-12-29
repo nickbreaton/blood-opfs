@@ -1,0 +1,77 @@
+/// Your code, the browser's disk, and one sheet of red glass between them.
+namespace bloodshot.opfs_cover
+
+const SIZE: f32 = 3.7
+
+@derive(Copy)
+pub struct LayerModel {
+    pub sheet: bloodshot.MeshId
+    pub glass: bloodshot.MeshId
+    pub code: bloodshot.MeshId
+    pub platter: bloodshot.MeshId
+    pub hub: bloodshot.MeshId
+    pub panel: bloodshot.MeshId
+    pub floor: bloodshot.MeshId
+}
+
+priv fn point(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// A rounded rectangle, cut out and thickened toward the camera.
+priv fn plate(width: f32, height: f32, depth: f32, radius: f32, bevel: f32) -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.extrude_polygon(bloodshot.rounded_rect_pts(width, height, radius, 12), [],
+        bloodshot.ExtrudeOptions { depth: depth, bevel: bevel, bevel_segments: 4u32 })
+}
+
+/// Lines of code as raised bars: indented like the block that uses the layer.
+priv fn code_bars() -> bloodshot.Mesh3D {
+    let bars = bloodshot.Mesh3D {}
+    let lines: Vec<(f32, f32)> = [(0.0, 2.1), (0.4, 1.5), (0.4, 2.2), (0.4, 1.1), (0.0, 0.3)]
+    for i in 0..lines.len() {
+        let (indent, width) = lines[i]
+        let center = point(-1.35 + indent + 0.5 * width, 1.1 - 0.55 * i.to_f32(), 0.0)
+        bars.push_mesh(plate(width, 0.2, 0.06, 0.1, 0.015), bloodshot.Transform3D.at(center))
+    }
+    bars
+}
+
+pub fn build_layer(mut g: bloodshot.Geometry3D) -> LayerModel fails { bloodshot.Error } {
+    LayerModel {
+        sheet: g.add(plate(SIZE, SIZE, 0.16, 0.42, 0.04)), glass: g.add(plate(SIZE, SIZE, 0.34, 0.42, 0.06))
+        code: g.add(code_bars())
+        platter: g.add(bloodshot.Mesh3D.ring(0.42, 1.6, 0.06, 0.02, 160)), hub: g.add(bloodshot.Mesh3D.ring(0.12, 0.38, 0.12, 0.03, 96))
+        panel: g.add(bloodshot.Mesh3D.panel())
+        floor: g.add(bloodshot.Mesh3D.cyclorama(200.0, 30.0, -60.0, 50.0, 90.0))
+    }
+}
+
+/// Lays a plate flat at `height`, with one corner toward the camera.
+priv fn level(height: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(point(0.0, height, 0.0)).yaw(-0.62)
+        .compose(bloodshot.Transform3D {}.pitch(-0.5 * std.f32.PI))
+}
+
+pub fn draw_layer(model: LayerModel, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let camera = bloodshot.Camera3D.photograph(point(-2.9, 8.6, 15.0), point(-2.9, 1.7, 0.0), 16.5, 0.24, 0.6, 0.0)
+    stage.scene3d.begin(camera, bloodshot.Trace3D {
+        spp: 96u32, bounces: 12u32, sample_key: .Some(7u64), environment: point(0.6, 0.6, 0.6), exposure: 1.0
+    })
+    let turn = bloodshot.Transform3D {}.yaw(-0.62)
+    let code = bloodshot.Material3D { albedo: point(0.003, 0.003, 0.0035), roughness: 0.9, base_ior: 1.12 }
+    let steel = bloodshot.Material3D { albedo: point(0.86, 0.87, 0.89), metallic: 1.0, roughness: 0.16 }
+    stage.scene3d.instance(model.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: point(0.8, 0.8, 0.8), roughness: 0.9, base_ior: 1.2 })
+    // The disk.
+    stage.scene3d.instance(model.sheet, level(0.32), bloodshot.Material3D { albedo: point(0.035, 0.037, 0.042), roughness: 0.38 })
+    stage.scene3d.instance(model.platter, bloodshot.Transform3D { origin: point(0.0, 0.44, 0.0), ..turn }, steel.clone())
+    stage.scene3d.instance(model.hub, bloodshot.Transform3D { origin: point(0.0, 0.46, 0.0), ..turn }, steel.clone())
+    // This package.
+    stage.scene3d.instance(model.glass, level(1.72), bloodshot.Material3D {
+        ior: 1.48, roughness: 0.03, sigma_a: point(0.25, 12.0, 10.0), transparent_shadows: true
+    })
+    // Your code.
+    stage.scene3d.instance(model.sheet, level(3.05), bloodshot.Material3D { albedo: point(0.6, 0.6, 0.6), roughness: 0.6 })
+    stage.scene3d.instance(model.code, level(3.15), code)
+
+    stage.scene3d.aimed_silk(model.panel, bloodshot.AimedSilk {
+        position: point(-7.0, 11.0, 5.0), target: point(0.0, 1.5, 0.0), width: 6.0, height: 6.0, flux: point(2500.0, 2450.0, 2370.0)
+    })
+}

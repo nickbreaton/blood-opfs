@@ -1,0 +1,98 @@
+/// The GitHub social preview, drawn on 640 x 320 points and saved at 1280 x 640 pixels.
+/// Run `sh render.sh` to make the picture.
+namespace bloodshot.opfs_cover
+
+const INK: ui.Color = ui.Color.srgb(22u8, 20u8, 22u8, 1.0)
+/// GitHub may crop the edges, so words stay this far inside.
+const MARGIN: f32 = 44.0
+
+pub struct Cover {
+    pub layer: LayerModel
+    pub title: Title
+}
+
+impl bloodshot.Painter for Cover {
+    fn draw(cover: Cover, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("cover", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.35 })
+            draw_layer(cover.layer, mut stage, mut v)
+            draw_title(cover.title, mut stage, mut v)
+        }
+    }
+}
+
+priv fn write(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, text: str, x: f32, y: f32, style: bloodshot.TypeStyle) {
+    stage.type_line(mut v, text, text, bloodshot.StyledTextSpec { x: x, y: y, style: style })
+}
+
+const NAME: str = "Blood OPFS"
+const NAME_WIDTH: f32 = 268.0
+/// Letter spacing of the name, as a fraction of its size.
+const TRACKING: f32 = -0.02
+const NAME_FACE: u8 = 16u8
+const LINE_FACE: u8 = 17u8
+
+/// Where each letter of the name goes. Bloodshot spaces letters by San Francisco's widths, so
+/// these come from the font itself.
+pub struct Title {
+    pub size: f32
+    pub letters: Vec<f32>
+}
+
+priv fn measure_title() -> Title needs { bloodshot.TextHost } {
+    let edges: Vec<f32> = []
+    for i in 0..=NAME.len() {
+        edges.push(bloodshot.exact_advance(NAME[0..i].clone(), 100.0, NAME_FACE) / 100.0 + TRACKING * i.to_f32())
+    }
+    let size = NAME_WIDTH / (edges[NAME.len()] - TRACKING)
+    let letters: Vec<f32> = []
+    for edge in edges { letters.push(edge * size) }
+    Title { size: size, letters: move letters }
+}
+
+priv fn load_font(face: str, slot: u8) -> bloodshot.FontSpec needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file("/System/Library/Fonts/Avenir Next.ttc#$face", slot) {
+        fail bloodshot.Error { kind: .Verify, detail: "cannot load the font $face" }
+    }
+    bloodshot.FontSpec { slot: slot, spec: face.clone() }
+}
+
+/// The name and one-line description.
+priv fn draw_title(title: Title, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let name = bloodshot.TypeStyle.new(title.size, NAME_FACE, INK)
+    for i in 0..NAME.len() {
+        stage.type_line(mut v, "name $i", NAME[i..i + 1].clone(), bloodshot.StyledTextSpec { x: MARGIN + title.letters[i], y: 112.0, style: name })
+    }
+    write(mut stage, mut v, "std.sys.Fs on the web", MARGIN, 172.0, bloodshot.TypeStyle.new(21.0, LINE_FACE, INK))
+}
+
+priv fn cover_scene() -> bloodshot.Scene<Cover> needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let geometry = bloodshot.Geometry3D {}
+    let fonts: Vec<bloodshot.FontSpec> = []
+    fonts.push(load_font("AvenirNext-Bold", NAME_FACE)?)
+    fonts.push(load_font("AvenirNext-Medium", LINE_FACE)?)
+    let cover = Cover { title: measure_title(), layer: build_layer(mut geometry)? }
+    let timeline = bloodshot.Seq.new()
+    let _ = timeline.beat("Cover")
+    timeline.seek(bloodshot.ms(100))
+    bloodshot.Scene<Cover> {
+        title: "Blood OPFS cover", duration_ns: bloodshot.ms(100), tl: timeline.compile_timeline()?
+        rig: move cover, geometry: move geometry, audio: [], fonts: move fonts
+        spec: bloodshot.CanvasSpec {
+            width_px: bloodshot.EvenPx(1280u32), height_px: bloodshot.EvenPx(640u32)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { usage => return cli.report(usage) }
+        try {
+            let options = params.finish()? ?? return 0u8
+            bloodshot.run_scene_cli(cover_scene()?, options)
+        } catch {
+            problem => { std.sys.Stdio.eprintln("Cover: ${problem.detail}"); 1u8 }
+        }
+    }
+}
