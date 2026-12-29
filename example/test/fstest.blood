@@ -98,10 +98,26 @@ priv fn basic_errors(mut out: [u8]) -> i32 needs { std.sys.Fs } {
 @export("view_fs_fds")
 pub fn fs_fds(mut out: [u8]) -> i32 {
     provide { opfs.Fs } {
-        fd_tests(mut out)
+        let code = fd_tests(mut out)
+        if code != 0 { return code }
+        unlinked_file(mut out) ?? err(mut out,"unlinked file io",-100)
     }
 }
 
+
+priv fn unlinked_file(mut out: [u8]) -> i32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open("reuse",.ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,std.bytes.of_str("old").view_of())?
+    std.sys.Fs.remove("reuse")?
+    std.sys.Fs.write("reuse",std.bytes.of_str("new"))?
+    let _ = std.sys.Fs.write_at(fd,0,std.bytes.of_str("O").view_of())?
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd,0,3,mut bytes)?
+    if std.text.from_utf8_lossy(bytes.view_of()) != "Old" { return err(mut out,"lost open file",-101) }
+    if std.sys.Fs.read_text("reuse")? != "new" { return err(mut out,"overwrote replacement",-102) }
+    0
+}
 
 priv fn fd_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
     let fd = std.sys.Fs.open("fd.bin",.ReadWriteCreate) catch { e => { dbg(e); return err(mut out,"open create",-1) } }
@@ -291,7 +307,7 @@ priv fn mutation_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } {
     std.sys.Fs.write("m/single",std.bytes.of_str("s")) catch { e => { dbg(e); return err(mut out,"write single",-46) } }
     std.sys.Fs.remove_tree("m/single") catch { e => { dbg(e); return err(mut out,"remove_tree file",-47) } }
     if std.sys.Fs.exists("m/single") catch { e => { dbg(e); return err(mut out,"exists single",-48) } } { return err(mut out,"single remains",-49) }
-    // Unsupported link and lock operations are explicit failures.
+    // Unsupported link operations are explicit failures.
     let lk: Option<std.sys.IoKind> = try { std.sys.Fs.read_link("m/target")?; .None } catch { e => .Some(e.kind) }
     if lk != .Some(.Invalid) { return err(mut out,"read_link",-50) }
     0
@@ -357,6 +373,27 @@ priv fn can_lock(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError
     }
 }
 
+priv fn range_tests(mut out: [u8], a: std.os.Fd) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let other = std.sys.Fs.open("lock",.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move other)
+    std.sys.Fs.lock(a,.RangeShared { start: 10, len: 20 })?
+    std.sys.Fs.lock(other,.RangeShared { start: 20, len: 10 })?
+    if !lock_blocked(a,.RangeExclusive { start: 15, len: 6 })? { return err(mut out,"partial overlap",-7) }
+    if !lock_blocked(other,.RangeExclusive { start: 10, len: 1 })? { return err(mut out,"failed upgrade lost lock",-11) }
+    std.sys.Fs.lock(a,.RangeUnlock { start: 14, len: 6 })?
+    std.sys.Fs.lock(other,.RangeExclusive { start: 14, len: 6 })?
+    if !lock_blocked(other,.RangeExclusive { start: 13, len: 1 })? { return err(mut out,"left range lost",-12) }
+    if !lock_blocked(other,.RangeExclusive { start: 20, len: 1 })? { return err(mut out,"right range lost",-13) }
+    std.sys.Fs.lock(a,.ExclusiveNonBlocking)?
+    std.sys.Fs.lock(a,.Unlock)?
+    if !lock_blocked(a,.RangeShared { start: 19, len: 2 })? { return err(mut out,"whole unlock released range",-14) }
+    std.sys.Fs.lock(a,.RangeTestExclusive { start: 30, len: 1 })?
+    std.sys.Fs.lock(other,.RangeExclusive { start: 30, len: 1 })?
+    if !lock_blocked(a,.RangeTestExclusive { start: 30, len: 1 })? { return err(mut out,"range probe missed writer",-15) }
+    // Closing other must release its ranges before the caller takes them.
+    0
+}
+
 priv fn lock_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
     let a = std.sys.Fs.open("lock",.ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move a)
@@ -364,8 +401,10 @@ priv fn lock_tests(mut out: [u8]) -> i32 needs { std.sys.Fs } fails { std.sys.Io
     if code != 0 { return code }
     if lock_blocked(a,.ExclusiveNonBlocking)? { return err(mut out,"close did not release",-6) }
     std.sys.Fs.lock(a,.Unlock)?
-    let range = try { std.sys.Fs.lock(a,.RangeExclusive { start: 0, len: 1 })?; false } catch { std.sys.IoError { .. } => true }
-    if !range { return err(mut out,"range lock accepted",-7) }
+    let ranges = range_tests(mut out,a)?
+    if ranges != 0 { return ranges }
+    std.sys.Fs.lock(a,.RangeExclusive { start: 10, len: 20 })?
+    std.sys.Fs.lock(a,.RangeUnlock { start: 10, len: 20 })?
     // The standard helpers work on top.
     let guard = std.sys.Fs.lock_path("guarded")?
     let taken = can_lock("guarded") ?? true

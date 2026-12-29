@@ -118,15 +118,20 @@ priv layer Live: std.sys.Fs needs { Host } {
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fetch("next","",fd.borrow().raw_fd(),0,65536,mut into)? }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { let _ = call("put","",bytes,fd.borrow().raw_fd(),0,0)? }
     fn sync(fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { let _ = ask("sync","",fd.borrow().raw_fd(),0,0)? }
-    /// Whole-file locks, shared with other tabs. Browsers have no byte-range locks.
+    /// Byte ranges are nonblocking and independent of whole-file locks.
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
-        // Shared, exclusive, do not wait. Zero unlocks.
-        let flags: u64 = match how {
-            .Unlock => 0, .Shared => 1, .Exclusive => 2,
-            .SharedNonBlocking => 5, .ExclusiveNonBlocking => 6,
-            _ => fail std.sys.io_of(std.os.ENOTSUP,"lock"),
+        let raw = fd.borrow().raw_fd()
+        let _ = match how {
+            .RangeShared { start, len } => ask("range_shared","",raw,start,len)?,
+            .RangeExclusive { start, len } => ask("range_exclusive","",raw,start,len)?,
+            .RangeUnlock { start, len } => ask("range_unlock","",raw,start,len)?,
+            .RangeTestExclusive { start, len } => ask("range_test","",raw,start,len)?,
+            .Unlock => ask("lock","",raw,0,0)?,
+            .Shared => ask("lock","",raw,1,0)?,
+            .Exclusive => ask("lock","",raw,2,0)?,
+            .SharedNonBlocking => ask("lock","",raw,5,0)?,
+            .ExclusiveNonBlocking => ask("lock","",raw,6,0)?,
         }
-        let _ = ask("lock","",fd.borrow().raw_fd(),flags,0)?
     }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { info("",fd.borrow().raw_fd())?.len }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fetch("at","",fd.borrow().raw_fd(),at,len,mut into)? }

@@ -42,7 +42,7 @@ export async function mount(module, directory, imports = {}) {
           decoder.decode(bytes(op, opLen)),
           decoder.decode(bytes(path, pathLen)),
           // Copy, because WebKit writes a view's whole buffer to the file.
-          bytes(data, dataLen).slice(), fd, Number(at), Number(len),
+          bytes(data, dataLen).slice(), fd, BigInt.asUintN(64, at), BigInt.asUintN(64, len),
         ))
       } catch (error) { return BigInt(statusOf(error)) }
     }),
@@ -72,6 +72,15 @@ class OpenFile {
     this.size = size
   }
   async change(command, size) {
+    if (!this.handle) {
+      // Unlinked descriptors keep their private contents until the last close.
+      const bytes = new Uint8Array(size)
+      bytes.set(await contents(this.snapshot.slice(0, size)))
+      if (command.type === 'write') bytes.set(command.data, command.position)
+      this.snapshot = new File([bytes], this.snapshot.name)
+      this.size = size
+      return
+    }
     this.snapshot = null
     this.writer ??= await this.handle.createWritable({keepExistingData: true})
     await this.writer.write(command)
@@ -94,6 +103,7 @@ class OpenFile {
   }
   // Another tab may have changed the file.
   async refresh() {
+    if (!this.handle) return
     await this.commit()
     this.snapshot = null
     this.size = (await this.file()).size
@@ -122,6 +132,11 @@ class FileSystem {
   constructor(root) { this.root = root }
 
   request(op, path, data, fd, at, len) {
+    if (op.startsWith('range_')) {
+      return this.rangeLock(this.descriptors.get(fd) ?? fail(INVALID), op, at, len)
+    }
+    at = Number(at)
+    len = Number(len)
     if (!Number.isSafeInteger(at) || !Number.isSafeInteger(len)) fail(INVALID)
     return fd ? this.descriptorRequest(op, data, fd, at, len) : this.pathRequest(op, path, data, at)
   }
@@ -139,8 +154,11 @@ class FileSystem {
     switch (op) {
       case 'close':
         this.descriptors.delete(fd)
-        if (--file.descriptors === 0) this.open.delete(key)
-        try { await file.commit() } finally { await descriptor.lock?.release() }
+        if (--file.descriptors === 0 && this.open.get(key) === file) this.open.delete(key)
+        try { await file.commit() } finally {
+          await descriptor.lock?.release()
+          await descriptor.ranges?.release()
+        }
         return 0
       case 'lock': return this.lock(descriptor, at)
       case 'stat': return this.stat(key, await file.file())
@@ -176,6 +194,62 @@ class FileSystem {
     }
   }
 
+  async lockPath(key) {
+    // Include the mount point so different mounts of the same file coordinate.
+    const root = await navigator.storage.getDirectory()
+    const base = await root.resolve(this.root) ?? fail(INVALID)
+    return [...base, key].join('/')
+  }
+
+  // Web Locks compare names for equality. Serialize the overlap check and
+  // publication per file, and publish each descriptor's ranges as one held
+  // Web Lock. Closing the tab automatically drops its record.
+  async rangeLock(descriptor, op, start, len) {
+    const path = await this.lockPath(descriptor.key)
+    const prefix = 'opfs-ranges:' + JSON.stringify(path) + ':'
+    const end = len === 0n ? 1n << 64n : start + len
+    if (end > 1n << 64n) fail(INVALID)
+    const exclusive = op === 'range_exclusive' || op === 'range_test'
+    const previous = descriptor.ranges
+
+    return navigator.locks.request('opfs-range-guard:' + path, async () => {
+      if (op !== 'range_unlock') {
+        const {held} = await navigator.locks.query()
+        for (const {name} of held) {
+          if (!name.startsWith(prefix) || name === previous?.name) continue
+          const [, ranges] = JSON.parse(name.slice(prefix.length))
+          for (const [lo, hi, writer] of ranges) {
+            if ((exclusive || writer) && BigInt(lo) < end && start < BigInt(hi)) fail(WOULD_BLOCK)
+          }
+        }
+        if (op === 'range_test') return 0
+      }
+
+      // Replace just the requested interval, preserving both outside pieces.
+      const ranges = []
+      for (const [lo, hi, writer] of previous?.ranges ?? []) {
+        if (hi <= start || end <= lo) ranges.push([lo, hi, writer])
+        else {
+          if (lo < start) ranges.push([lo, start, writer])
+          if (end < hi) ranges.push([end, hi, writer])
+        }
+      }
+      if (op !== 'range_unlock') ranges.push([start, end, exclusive])
+      const {file} = descriptor
+      if (previous) await file.commit()
+      if (op !== 'range_unlock') await file.refresh()
+      let next
+      if (ranges.length) {
+        const encoded = ranges.map(([lo, hi, writer]) => [String(lo), String(hi), writer])
+        const name = prefix + JSON.stringify([crypto.randomUUID(), encoded])
+        next = {name, ranges, release: await acquireLock(name, {})}
+      }
+      descriptor.ranges = next
+      await previous?.release()
+      return 0
+    })
+  }
+
   async lock(descriptor, flags) {
     const {key, file} = descriptor
     const mode = flags & LOCK_SHARED ? 'shared' : flags & LOCK_EXCLUSIVE ? 'exclusive' : null
@@ -186,10 +260,7 @@ class FileSystem {
       descriptor.lock = null
     }
     if (!mode) return 0
-    // Name the lock after the full OPFS path, so it matches however the directory was mounted.
-    const opfs = await navigator.storage.getDirectory()
-    const base = await opfs.resolve(this.root) ?? [this.root.name]
-    const release = await acquireLock(['opfs:', ...base, key].join('/'), {mode, ifAvailable: !!(flags & LOCK_NO_WAIT)})
+    const release = await acquireLock('opfs:/' + await this.lockPath(key), {mode, ifAvailable: !!(flags & LOCK_NO_WAIT)})
     if (!release) fail(WOULD_BLOCK)
     descriptor.lock = {mode, release}
     await file.refresh()
@@ -233,10 +304,20 @@ class FileSystem {
         if (await exists(parent, name)) fail(EXISTS)
         await directory(parent, name, true)
         return 0
-      case 'remove':
-        this.requireClosed(key)
+      case 'remove': {
+        // Keep open descriptors usable after the path is removed.
+        const file = this.open.get(key)
+        if (!file) this.requireClosed(key)
+        const snapshot = file && await file.file()
+        const detached = file && new File([await contents(snapshot)], name, {lastModified: snapshot.lastModified})
         await parent.removeEntry(name)
+        if (file) {
+          this.open.delete(key)
+          file.handle = null
+          file.snapshot = detached
+        }
         return 0
+      }
       case 'copy': {
         const source = await find(parent, name)
         const target = await this.locate(decoder.decode(data))
@@ -340,7 +421,7 @@ class FileSystem {
     return 0
   }
 
-  // A file cannot be moved or removed while Blood has it open.
+  // Moving a path or deleting a tree requires all affected files to be closed.
   requireClosed(key) {
     for (const path of this.open.keys()) {
       if (path === key || path.startsWith(key + '/')) fail(WOULD_BLOCK)
