@@ -38,4 +38,4 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
 ## Example
 
-For a complete app using it and built on [blood-web](https://github.com/anomalyco/blood-web), see the [Git repository browser](example/README.md).
+For a complete app, see the [Git repository browser](example/README.md).
