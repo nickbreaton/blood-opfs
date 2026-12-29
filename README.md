@@ -36,6 +36,7 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
    `module` is your compiled `WebAssembly.Module`. Copy [opfs.blood.js](src/opfs.blood.js) next to your page, and update it whenever you update the package so the two stay compatible.
 
-## Example
+## Examples
 
-For a complete app, see the [Git repository browser](example/README.md).
+- [Git repository browser](example/README.md)
+- [SQLite console](examples/sqlite/README.md)

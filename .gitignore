@@ -4,3 +4,6 @@ example/public/blood-dom.js
 example/serve
 example/public/opfs.blood.js
 .github/social/.bloodshot/
+examples/sqlite/public/app.wasm
+examples/sqlite/public/blood-dom.js
+examples/sqlite/public/opfs.blood.js

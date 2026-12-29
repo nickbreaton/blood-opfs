@@ -1,0 +1,101 @@
+/// Fills a new database with a made-up shop: about a million rows.
+namespace console
+
+const CUSTOMERS: u64 = 50_000u64
+const PRODUCTS: u64 = 2_000u64
+const ORDERS: u64 = 250_000u64
+/// Each order has one to five items, so the exact number of rows varies.
+const EXPECTED_ROWS: u64 = CUSTOMERS + PRODUCTS + ORDERS * 4u64
+const ROWS_PER_UPDATE: u64 = 5_000u64
+
+const FIRST_ORDER: i64 = 1_672_531_200i64 // 2023-01-01
+const SECONDS_BETWEEN_ORDERS: u64 = 500u64
+
+const FIRST_NAMES: [str; 24] = ["Ada", "Amir", "Bea", "Carlos", "Chloe", "Dev", "Elena", "Felix", "Grace", "Hana", "Ivan", "Jade", "Kofi", "Lena", "Mateo", "Nia", "Omar", "Priya", "Quinn", "Rosa", "Sam", "Tara", "Wei", "Zoe"]
+const LAST_NAMES: [str; 24] = ["Adams", "Bauer", "Chen", "Diaz", "Evans", "Fischer", "Garcia", "Haddad", "Ito", "Jensen", "Khan", "Lopez", "Mensah", "Novak", "Okafor", "Patel", "Quist", "Rossi", "Silva", "Tanaka", "Usman", "Vega", "Wong", "Young"]
+const CITIES: [str; 16] = ["Amsterdam", "Austin", "Berlin", "Cape Town", "Chicago", "Dublin", "Lagos", "Lisbon", "London", "Melbourne", "Mumbai", "Paris", "Seattle", "Seoul", "Tokyo", "Toronto"]
+const COUNTRIES: [str; 16] = ["Netherlands", "United States", "Germany", "South Africa", "United States", "Ireland", "Nigeria", "Portugal", "United Kingdom", "Australia", "India", "France", "United States", "South Korea", "Japan", "Canada"]
+const STYLES: [str; 12] = ["Classic", "Compact", "Everyday", "Folding", "Heavy", "Light", "Modern", "Quiet", "Rustic", "Slim", "Soft", "Vintage"]
+const MATERIALS: [str; 10] = ["Bamboo", "Canvas", "Ceramic", "Copper", "Cotton", "Glass", "Leather", "Oak", "Steel", "Wool"]
+const ITEMS: [str; 12] = ["Backpack", "Blanket", "Bowl", "Chair", "Desk", "Kettle", "Lamp", "Mug", "Notebook", "Pan", "Shelf", "Wallet"]
+const CATEGORIES: [str; 12] = ["Travel", "Bedroom", "Kitchen", "Furniture", "Furniture", "Kitchen", "Lighting", "Kitchen", "Office", "Kitchen", "Furniture", "Travel"]
+const STATUSES: [str; 6] = ["delivered", "delivered", "delivered", "shipped", "pending", "returned"]
+
+/// Replaces the database. It is built in memory and then saved in one write,
+/// which is much faster than sending every page to disk as it changes.
+/// `report` hears how many rows exist so far.
+priv fn seed(path: str, report: (u64) -> ()) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let bytes = provide { std.sys.MemFs } {
+        build(path, report)?
+        std.sys.Fs.read(path)?
+    }
+    // A journal left by a crash belongs to the old database.
+    for suffix in ["-journal", "-wal"] {
+        if std.sys.Fs.exists("$path$suffix")? { std.sys.Fs.remove("$path$suffix")? }
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn build(path: str, report: (u64) -> ()) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let random = std.rand.seeded(1u64)
+    let _ = db.exec("""
+        BEGIN;
+        CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, city TEXT NOT NULL, country TEXT NOT NULL);
+        CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, price REAL NOT NULL);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), ordered_at TEXT NOT NULL, status TEXT NOT NULL);
+        CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL, price REAL NOT NULL);
+        """)?
+
+    for id in 1..=CUSTOMERS {
+        let first = FIRST_NAMES[random.below(24u64)]
+        let last = LAST_NAMES[random.below(24u64)]
+        let place = random.below(16u64)
+        let email = "${std.text.ascii_lower_str(first)}.${std.text.ascii_lower_str(last)}$id@example.com"
+        let _ = db.exec_params("INSERT INTO customers VALUES (?, ?, ?, ?, ?)", [
+            .Int(id.to_i64()), bsqlite.OwnedVal.text("$first $last"), bsqlite.OwnedVal.text(email),
+            bsqlite.OwnedVal.text(CITIES[place]), bsqlite.OwnedVal.text(COUNTRIES[place]),
+        ])?
+        if id % ROWS_PER_UPDATE == 0u64 { report(id) }
+    }
+
+    let prices: Vec<f64> = []
+    for id in 1..=PRODUCTS {
+        let item = random.below(12u64)
+        let name = "${STYLES[random.below(12u64)]} ${MATERIALS[random.below(10u64)]} ${ITEMS[item]}"
+        let price = (random.below(19_500u64) + 500u64).to_f64() / 100.0
+        prices.push(price)
+        let _ = db.exec_params("INSERT INTO products VALUES (?, ?, ?, ?)", [
+            .Int(id.to_i64()), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(CATEGORIES[item]), .Real(price),
+        ])?
+    }
+
+    let rows = CUSTOMERS + PRODUCTS
+    let next_update = rows + ROWS_PER_UPDATE
+    for id in 1..=ORDERS {
+        let time = FIRST_ORDER + (id * SECONDS_BETWEEN_ORDERS + random.below(SECONDS_BETWEEN_ORDERS)).to_i64()
+        let _ = db.exec_params("INSERT INTO orders VALUES (?, ?, datetime(?, 'unixepoch'), ?)", [
+            .Int(id.to_i64()), .Int(random.below(CUSTOMERS).to_i64() + 1), .Int(time),
+            bsqlite.OwnedVal.text(STATUSES[random.below(6u64)]),
+        ])?
+        rows += 1u64
+        for _ in 0..=random.below(5u64) {
+            let product = random.below(PRODUCTS)
+            let _ = db.exec_params("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES (?, ?, ?, ?)", [
+                .Int(id.to_i64()), .Int(product.to_i64() + 1), .Int(random.below(4u64).to_i64() + 1), .Real(prices[product]),
+            ])?
+            rows += 1u64
+        }
+        if rows >= next_update {
+            report(rows)
+            next_update = rows + ROWS_PER_UPDATE
+        }
+    }
+    let _ = db.exec("""
+        CREATE INDEX orders_customer ON orders(customer_id);
+        CREATE INDEX order_items_order ON order_items(order_id);
+        CREATE INDEX order_items_product ON order_items(product_id);
+        COMMIT;
+        """)?
+}

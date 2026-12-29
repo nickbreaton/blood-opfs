@@ -1,0 +1,104 @@
+/// Runs what was typed and turns the answer into text for the page.
+namespace console
+
+/// The page stops reading here, so `SELECT * FROM order_items` stays quick.
+const MAX_ROWS: u64 = 500u64
+
+@derive(Copy, Eq)
+pub enum CellKind {
+    Null
+    Number
+    Text
+}
+
+pub struct Cell {
+    pub kind: CellKind,
+    pub text: str,
+}
+
+/// What one run produced. Statements that return no rows leave `columns` empty.
+pub struct Output {
+    pub columns: Vec<str> = [],
+    pub rows: Vec<Vec<Cell>> = [],
+    /// True when the query had more rows than `MAX_ROWS`.
+    pub more: bool = false,
+    /// Several statements ran together, so their rows were not kept.
+    pub script: bool = false,
+    pub changes: i64 = 0i64,
+    pub error: str = "",
+}
+
+pub fn run_sql(mut db: bsqlite.Database, sql: str) -> Output needs { std.sys.Fs } {
+    let before = db.total_changes()
+    let output = Output {}
+    let ran = try execute(mut db, sql, mut output)
+    // `prepare` takes one statement and calls anything else a usage error.
+    if ran is .Err(.Usage) {
+        output.script = true
+        ran = try run_script(mut db, sql)
+    }
+    if ran is .Err(e) { output.error = describe(e, db) }
+    output.changes = db.total_changes() - before
+    output
+}
+
+priv fn run_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+}
+
+priv fn execute(mut db: bsqlite.Database, sql: str, mut output: Output) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let statement = db.prepare(sql)?
+    let read = try read_rows(mut statement, mut db, mut output)
+    // Ending a statement can fail too, for example when it commits.
+    let ended: Result<(), bsqlite.Error> = match bsqlite.Statement.finish(move statement, mut db) {
+        .Closed => .Ok(()),
+        .Failed(e) => .Err(e),
+        .WrongOwner(other) => {
+            bsqlite.internal.release_statement(move other)
+            .Err(.Usage)
+        }
+    }
+    read?
+    ended?
+}
+
+priv fn read_rows(mut statement: bsqlite.Statement, mut db: bsqlite.Database, mut output: Output) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..statement.column_count() {
+        output.columns.push(std.text.from_utf8_lossy(statement.column_name(i)?))
+    }
+    while statement.step(mut db)? is .Row {
+        if output.rows.len() == MAX_ROWS {
+            output.more = true
+            return
+        }
+        let row: Vec<Cell> = []
+        for i in 0..statement.column_count() { row.push(show_cell(statement.column(i)?)) }
+        output.rows.push(move row)
+    }
+}
+
+priv fn show_cell(value: bsqlite.OwnedVal) -> Cell {
+    match value {
+        .Null => Cell { kind: .Null, text: "NULL" },
+        .Int(n) => Cell { kind: .Number, text: "$n" },
+        .Real(n) => Cell { kind: .Number, text: "$n" },
+        .Text(bytes) => Cell { kind: .Text, text: std.text.from_utf8_lossy(bytes.view_of()) },
+        .Blob(bytes) => Cell { kind: .Text, text: "x'${std.enc.hex_str(bytes.view_of())}'" },
+    }
+}
+
+priv fn describe(e: bsqlite.Error, db: bsqlite.Database) -> str {
+    if e == .NotFound { return "no such table or column" }
+    let text = bsqlite.error_text(e)
+    if e != .Constraint { return text }
+    if db.last_constraint_kind() is .Some(kind) { "$text: ${std.text.show(kind).replace("ConstraintKind.", "")}" } else { text }
+}
+
+priv fn table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let found = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name") ?? return names
+    for row in found.rows {
+        if row.vals[0].as_str() is .Some(name) { names.push(name) }
+    }
+    names
+}

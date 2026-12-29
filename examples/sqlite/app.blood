@@ -1,0 +1,62 @@
+/// The console's state, and what each click or keystroke does to it.
+namespace console
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SqlInput
+    Run
+    OpenTable(u64)
+    Seed
+    Reopen
+    Tables
+}
+
+/// Work that needs the database. The event loop does it after handling the event.
+@derive(Copy)
+pub enum Action {
+    None
+    Run
+    Seed
+    Reopen
+}
+
+pub struct State {
+    pub action: Action = .None,
+    pub sql: str = "",
+    /// Names shown in the sidebar.
+    pub tables: Vec<str> = [],
+    pub size: u64 = 0u64,
+    /// The SQL that produced `output`, which may differ from what is being typed.
+    pub ran: str = "",
+    pub output: Output = Output {},
+    pub milliseconds: u64 = 0u64,
+    pub running: bool = false,
+    /// The results redraw only when this changes.
+    pub revision: u64 = 1u64,
+    pub seeding: bool = false,
+    pub seeded_rows: u64 = 0u64,
+    /// Why the database could not be opened or seeded.
+    pub problem: str = "",
+    /// True when another tab has the database open.
+    pub locked: bool = false,
+    /// True on mobile when the tables are showing instead of the results.
+    pub browse: bool = false,
+}
+
+pub fn on(mut state: State, move message: Msg, event: web.Event, mut _cmds: web.Cmds<Msg>) -> bool {
+    match message {
+        .SqlInput => { state.sql = event.value.clone() }
+        .Run => {
+            if !state.sql.trim().is_empty() { state.action = .Run }
+        }
+        .OpenTable(index) => {
+            let name = state.tables[index].replace("\"", "\"\"")
+            state.sql = "SELECT * FROM \"$name\""
+            state.action = .Run
+        }
+        .Seed => { state.action = .Seed }
+        .Reopen => { state.action = .Reopen }
+        .Tables => { state.browse = true }
+    }
+    true
+}

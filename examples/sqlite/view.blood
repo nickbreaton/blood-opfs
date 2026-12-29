@@ -1,0 +1,215 @@
+/// Draws the page from State. All interactions emit Msg values.
+namespace console
+
+pub fn draw(state: State, mut view: web.View<Msg>) {
+    let ready = !state.seeding && state.problem.is_empty()
+    draw_header(state, ready, mut view)
+    draw_setup(state, !ready, mut view)
+    view.section { view =>
+        view.id("workspace")
+        view.bool_attr("hidden", !ready)
+        draw_nav(state, mut view)
+        view.main_el { view =>
+            view.class(if state.browse { "browse" } else { "" })
+            draw_sidebar(state, mut view)
+            view.article { view =>
+                draw_status(state, mut view)
+                if !state.ran.is_empty() {
+                    view.memo(1u64, state.revision) { subtree => draw_output(state.output, mut subtree) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_header(state: State, ready: bool, mut view: web.View<Msg>) {
+    view.header { view =>
+        view.form { view =>
+            view.on_submit(Msg.Run)
+            view.textarea { view =>
+                view.id("sql")
+                view.attr("rows", "1")
+                view.aria_label("SQL")
+                view.placeholder("SELECT * FROM orders")
+                view.attr("autocapitalize", "none")
+                view.attr("autocorrect", "off")
+                view.attr("autocomplete", "off")
+                view.attr("spellcheck", "false")
+                view.prop_str("value", state.sql.clone())
+                view.on_input(Msg.SqlInput)
+            }
+            view.button { view =>
+                view.bool_attr("disabled", !ready || state.running || state.sql.trim().is_empty())
+                view.text("Run")
+            }
+        }
+    }
+}
+
+/// Fills the page while there is no database to query.
+priv fn draw_setup(state: State, visible: bool, mut view: web.View<Msg>) {
+    view.section { view =>
+        view.id("empty")
+        view.bool_attr("hidden", !visible)
+        view.h1 { view => view.text(if state.seeding { "Creating the database" } else { "Could not open the database" }) }
+        view.p { view =>
+            view.class("lede")
+            view.role("status")
+            view.text(if state.seeding { "Adding about a million rows to this browser's bsqlite database." } else { state.problem.clone() })
+        }
+        if state.seeding {
+            view.el("progress") { view =>
+                view.aria_label("Creating the database")
+                view.attr("max", "$EXPECTED_ROWS")
+                view.attr("value", "${state.seeded_rows}")
+            }
+            view.p { view =>
+                view.class("hint")
+                view.aria_hidden()
+                view.text("${grouped(state.seeded_rows)} rows")
+            }
+        } else {
+            view.button { view =>
+                view.class("primary")
+                view.on_click(if state.locked { Msg.Reopen } else { Msg.Seed })
+                view.text(if state.locked { "Try again" } else { "Seed again" })
+            }
+        }
+    }
+}
+
+priv fn draw_nav(state: State, mut view: web.View<Msg>) {
+    view.nav { view =>
+        view.button { view =>
+            view.id("tables")
+            view.bool_attr("hidden", state.browse)
+            view.on_click(Msg.Tables)
+            view.text("‹ Tables")
+        }
+        view.strong { view => view.text(DATABASE) }
+        view.span { view =>
+            view.class("dim")
+            view.text(megabytes(state.size))
+        }
+        view.button { view =>
+            view.id("seed")
+            view.bool_attr("disabled", state.running)
+            view.on_click(Msg.Seed)
+            view.text("Seed again")
+        }
+    }
+}
+
+priv fn draw_sidebar(state: State, mut view: web.View<Msg>) {
+    view.aside { view =>
+        view.aria_label("Tables")
+        view.h2 { view => view.text("Tables") }
+        for i in 0..state.tables.len() {
+            view.button { view =>
+                view.key(state.tables[i].clone())
+                view.on_click(Msg.OpenTable(i))
+                view.text(state.tables[i].clone())
+            }
+        }
+    }
+}
+
+priv fn draw_status(state: State, mut view: web.View<Msg>) {
+    view.div { view =>
+        view.class("path")
+        view.span { view =>
+            view.id("path")
+            view.text(if state.ran.is_empty() { "Run a query or choose a table" } else { state.ran.clone() })
+        }
+        view.span { view =>
+            view.id("size")
+            view.role("status")
+            view.text(if state.running { "Running…" } else if state.ran.is_empty() { "" } else { summary(state) })
+        }
+    }
+}
+
+priv fn summary(state: State) -> str {
+    let output = state.output
+    if !output.error.is_empty() { return "Failed" }
+    let time = "${state.milliseconds} ms"
+    if output.columns.is_empty() { return time }
+    let count = output.rows.len()
+    if output.more { return "First $count rows · $time" }
+    "$count ${if count == 1u64 { "row" } else { "rows" }} · $time"
+}
+
+priv fn draw_output(output: Output, mut view: web.View<Msg>) {
+    view.div { view =>
+        view.id("output")
+        view.attr("tabindex", "0")
+        view.aria_label("Results")
+        if !output.error.is_empty() {
+            view.p { view =>
+                view.class("error")
+                view.role("alert")
+                view.text(output.error.clone())
+            }
+        } else if output.columns.is_empty() {
+            view.p { view => view.text(finished_message(output)) }
+        } else {
+            draw_table(output, mut view)
+        }
+    }
+}
+
+priv fn finished_message(output: Output) -> str {
+    let changed = match output.changes {
+        0i64 => "Done.",
+        1i64 => "1 row changed.",
+        n => "${grouped(n.to_u64())} rows changed.",
+    }
+    if output.script { "$changed Run one statement at a time to see its rows." } else { changed }
+}
+
+priv fn draw_table(output: Output, mut view: web.View<Msg>) {
+    view.table { view =>
+        view.thead { view =>
+            view.tr { view =>
+                for name in output.columns {
+                    view.th { view =>
+                        view.attr("scope", "col")
+                        view.text(name.clone())
+                    }
+                }
+            }
+        }
+        view.tbody { view =>
+            for row in output.rows {
+                view.tr { view =>
+                    for cell in row {
+                        view.td { view =>
+                            match cell.kind {
+                                .Null => view.class("null"),
+                                .Number => view.class("number"),
+                                .Text => (),
+                            }
+                            view.text(cell.text.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 1234567 becomes "1,234,567".
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0u64 && (digits.len() - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+priv fn megabytes(size: u64) -> str {
+    let tenths = size * 10u64 / 1048576u64
+    "${tenths / 10u64}.${tenths % 10u64} MiB"
+}

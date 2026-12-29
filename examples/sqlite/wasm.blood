@@ -1,0 +1,144 @@
+/// The program the page runs. This is where the example chooses its filesystem.
+namespace console
+
+const DATABASE: str = "console.db"
+
+/// The browser page. `next` pauses Blood until the page sends an event, then
+/// returns the size of its payload.
+priv shareable extern service Page {
+    fn next() -> i64 = "page_next_event"
+    /// The event handler's slot.
+    fn id() -> u32 = "page_event_id"
+    fn take(mut payload: [u8]) = "page_event_take"
+    fn patch(bytes: [u8]) = "page_patch"
+    /// Pauses Blood until the browser has painted the last patch.
+    fn paint() = "page_paint"
+    /// Shows the browser's own confirmation. Returns 1 for OK and 0 for Cancel.
+    fn confirm(question: [u8]) -> u32 = "page_confirm"
+    /// Milliseconds since the page opened.
+    fn now() -> f64 = "page_now"
+    /// Milliseconds since 1970, for SQL's `datetime('now')`.
+    fn wall() -> f64 = "page_wall"
+}
+
+/// Runs for as long as the page is open. Swap `opfs.Fs` for `std.sys.MemFs` to
+/// keep the database in memory until refresh.
+@export("run")
+pub fn run() {
+    provide { opfs.Fs, Page } {
+        let island = web.IslandHost.new<State, Msg>(State {})
+        let unused: Vec<u8> = []
+        let first = island.begin_view()
+        draw(island.state, mut first)
+        let _ = island.mount(move first, mut unused)
+        Page.patch(island.ops.to_vec())
+
+        let size = try std.sys.Fs.stat(DATABASE)
+        let missing = if size is .Ok(stat) { stat.len == 0u64 } else { true }
+        if missing { create_database(mut island) }
+        // Each session ends when the database file has to be replaced or reopened.
+        while true { run_session(mut island) }
+    }
+}
+
+priv fn create_database(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, Page } {
+    island.state = State { seeding: true }
+    redraw(mut island)
+    Page.paint()
+    let problem = try {
+        seed(DATABASE) { rows =>
+            island.state.seeded_rows = rows
+            redraw(mut island)
+            Page.paint()
+        }?
+        ""
+    } catch {
+        std.sys.IoError { .. } => "It could not be saved. This browser may be out of storage.",
+        e => bsqlite.error_text(e),
+    }
+    island.state.seeding = false
+    island.state.problem = problem
+}
+
+/// Keeps one connection open, so transactions and temporary tables work across runs.
+priv fn run_session(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, Page } {
+    // Trusted skips checking every page on open. Only `seed` creates this file.
+    let db = bsqlite.Database.open_rw_trusted(DATABASE) catch {
+        e => {
+            island.state.locked = e == .Busy
+            island.state.problem = if e == .Busy { "It is open in another tab. Close that tab, then try again." } else { bsqlite.error_text(e) }
+            redraw(mut island)
+            while true {
+                match next_action(mut island) {
+                    .Reopen => return
+                    .Seed => {
+                        create_database(mut island)
+                        return
+                    }
+                    _ => (),
+                }
+            }
+            return
+        }
+    }
+    let replace = use_database(mut island, mut db)
+    bsqlite.Database.close(move db)
+    if replace { create_database(mut island) }
+}
+
+/// Returns true when the user asked for a new database.
+priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Database) -> bool needs { std.sys.Fs, Page } {
+    island.state.problem = ""
+    refresh(mut island.state, mut db)
+    redraw(mut island)
+    // A failed write can leave the connection unusable, so open a new one.
+    while !db.is_poisoned() {
+        match next_action(mut island) {
+            .None | .Reopen => (),
+            .Seed => {
+                let question = "Replace the database with new sample data? Your changes will be lost."
+                if Page.confirm(std.bytes.of_str(question).view_of()) == 1u32 { return true }
+            }
+            .Run => {
+                island.state.running = true
+                island.state.browse = false
+                island.state.ran = island.state.sql.trim().clone()
+                redraw(mut island)
+                Page.paint()
+
+                db.set_clock_wall_ns(Page.wall().to_i64() * 1_000_000i64)
+                let start = Page.now()
+                island.state.output = run_sql(mut db, island.state.ran)
+                island.state.milliseconds = (Page.now() - start).to_u64()
+                island.state.revision += 1u64
+                island.state.running = false
+                refresh(mut island.state, mut db)
+                redraw(mut island)
+            }
+        }
+    }
+    false
+}
+
+priv fn refresh(mut state: State, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    state.tables = table_names(mut db)
+    if (try std.sys.Fs.stat(DATABASE)) is .Ok(stat) { state.size = stat.len }
+}
+
+/// Waits for one event, updates the page, and returns any database work it asked for.
+priv fn next_action(mut island: web.IslandHost<State, Msg>) -> Action needs { Page } {
+    let payload = Vec.filled<u8>(Page.next().to_u64(), 0u8)
+    Page.take(mut payload)
+    let unused: Vec<u8> = []
+    island.ops.clear()
+    let _ = island.dispatch(Page.id(), std.text.from_utf8_lossy(payload), on, draw, mut unused)
+    if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
+    std.mem.replace(mut island.state.action, Action.None)
+}
+
+priv fn redraw(mut island: web.IslandHost<State, Msg>) needs { Page } {
+    let unused: Vec<u8> = []
+    island.ops.clear()
+    let _ = island.settle(true, on, draw, mut unused)
+    if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
+}
