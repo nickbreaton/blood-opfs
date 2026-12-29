@@ -94,13 +94,11 @@ pub fn save_repo_config(repo: Manifest, current: bool) -> bool needs { std.sys.F
 
 /// Derives the display name from the clone URL path only: `org/repo`, never the host.
 pub fn repo_name_from_url(url: str) -> str {
-    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return url.clone() }
-    let path = parsed.path.clone()
-    let start: u64 = if path.starts_with("/") { 1u64 } else { 0u64 }
-    let end = path.len()
-    let trimmed_end = if end >= 4u64 && path.ends_with(".git") { end - 4u64 } else { end }
-    if trimmed_end <= start { return url.clone() }
-    path[start..trimmed_end].clone()
+    // Skip past `https://` to find where the path starts.
+    let start = (url.find_from("/", 8u64) ?? return url.clone()) + 1u64
+    let end = if url.ends_with(".git") { url.len() - 4u64 } else { url.len() }
+    if end <= start { return url.clone() }
+    url[start..end].clone()
 }
 
 /// Lists the oldest commits we have, so Git does not look for their parents.

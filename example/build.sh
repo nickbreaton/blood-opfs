@@ -10,7 +10,8 @@ blood build viewer.run \
   -o "$tmp/app.wasm" \
   --emit cdylib \
   --target wasm32-unknown-unknown \
-  --opt z
+  --opt z \
+  --lto full
 blood build example_server.main -o "$tmp/serve"
 
 cp "$tmp/app.wasm" public/app.wasm

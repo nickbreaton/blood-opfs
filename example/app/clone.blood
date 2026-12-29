@@ -6,31 +6,26 @@
 namespace viewer
 
 /// Validates and normalizes a public HTTPS clone URL. GitHub shorthand URLs get `.git`.
+/// This checks the text itself because `std.url` adds Unicode tables to the download.
 priv fn parse_repo_url(input: str) -> std.Result<str, str> {
-    let url_requirement = "Enter a public HTTPS Git URL without credentials or query parameters."
-    let parsed = std.url.parse(input.trim()) catch {
-        std.Malformed { .. } => return .Err("Invalid URL"),
+    let url = input.trim().clone()
+    while url.ends_with("/") { url = url[0..url.len() - 1u64].clone() }
+    if !std.text.ascii_lower_str(url).starts_with("https://") {
+        return .Err("Enter a public HTTPS Git URL.")
     }
-    if parsed.scheme != "https"
-        || !parsed.userinfo.is_empty()
-        || parsed.query.is_some()
-        || parsed.fragment.is_some()
-        || parsed.path == "/" {
-        return .Err(url_requirement)
+    for i in 0..url.len() {
+        let byte = url.byte(i)
+        if byte <= ' ' || byte > '~' || byte == '@' || byte == '?' || byte == '#' || byte == '\\' {
+            return .Err("Enter a Git URL without credentials, query parameters or special characters.")
+        }
     }
-    let trimmed = parsed.path.clone()
-    while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
-        trimmed = trimmed[0..trimmed.len() - 1u64].clone()
-    }
-    if trimmed.is_empty() { return .Err(url_requirement) }
-    if parsed.host == "github.com" && !trimmed.ends_with(".git") {
-        trimmed = "${trimmed}.git"
-    }
-    let authority = match parsed.port {
-        .Some(port) => "${parsed.host}:$port",
-        .None => parsed.host.clone(),
-    }
-    .Ok("https://${authority}${trimmed}")
+    let address = url[8..url.len()].clone()
+    let slash = find_text(address, "/") ?? 0u64
+    if slash == 0u64 { return .Err("Enter the full URL of a Git repository.") }
+    let host = std.text.ascii_lower_str(address[0..slash].clone())
+    let path = address[slash..address.len()].clone()
+    if host == "github.com" && !path.ends_with(".git") { path.push(".git") }
+    .Ok("https://$host$path")
 }
 
 /// Number of history levels requested from the default branch at clone time.
