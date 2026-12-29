@@ -30,15 +30,23 @@ priv layer Example(public_dir: str): http.Exchange needs { std.sys.Fs } {
     }
 }
 
-/// Compresses files when the browser allows it, which more than halves the WASM download.
+/// Sends a file only if the browser's saved copy is out of date, compressed when it allows that.
 priv fn serve_file(request: http.Request, public_dir: str, filename: str, content_type: str) -> http.Response needs { std.sys.Fs } {
     let path = std.path.join_in(std.path.host_flavor(), public_dir, filename)
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return http.Response.status(404u16) }
-    let gzip = (request.header("Accept-Encoding") ?? "").contains("gzip")
-    let response = http.Response.bytes(200u16, if gzip { std.compress.gzip.compress(bytes) } else { bytes })
-        .with_content_type(content_type)
-        .with_header("Vary", "Accept-Encoding")
-    if gzip { response.with_header("Content-Encoding", "gzip") } else { response }
+    // `W/` marks the tag as shared by the compressed and plain versions.
+    let etag = "W/\"${std.enc.hex_str(std.hash.blake3(bytes))}\""
+    let unchanged = (request.header("If-None-Match") ?? "").contains(etag)
+    let gzip = !unchanged && (request.header("Accept-Encoding") ?? "").contains("gzip")
+    let response = if unchanged {
+        http.Response.empty(304u16)
+    } else {
+        http.Response.bytes(200u16, if gzip { std.compress.gzip.compress(bytes) } else { bytes })
+            .with_content_type(content_type)
+    }
+    if gzip { response = response.with_header("Content-Encoding", "gzip") }
+    // "no-cache" lets browsers keep the file, but they must ask whether it changed.
+    response.with_header("ETag", etag).with_header("Cache-Control", "no-cache").with_header("Vary", "Accept-Encoding")
 }
 
 /// Git servers do not allow requests from other websites' pages, so the page asks this server.
