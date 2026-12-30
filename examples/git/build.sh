@@ -17,4 +17,4 @@ blood build example_server.main -o "$tmp/serve"
 cp "$tmp/app.wasm" public/app.wasm
 cp "$tmp/serve" serve
 cp vendor/blood-dom.min.js public/blood-dom.js
-cp ../src/opfs.blood.js public/opfs.blood.js
+cp ../../src/opfs.blood.js public/opfs.blood.js

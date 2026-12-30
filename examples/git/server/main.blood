@@ -1,5 +1,5 @@
 /// Serves the example's files and forwards its Git downloads, written in Blood on `pkg/http`.
-/// Run from `example/` (or pass a directory as the first argument); listens on 127.0.0.1:5192.
+/// Run from `examples/git/` (or pass a directory as the first argument); listens on 127.0.0.1:5192.
 namespace example_server
 
 const PORT: u16 = 5192u16

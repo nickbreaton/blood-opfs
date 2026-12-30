@@ -38,5 +38,5 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
 ## Examples
 
-- [Git repository browser](example/README.md)
+- [Git repository browser](examples/git/README.md)
 - [SQLite console](examples/sqlite/README.md)

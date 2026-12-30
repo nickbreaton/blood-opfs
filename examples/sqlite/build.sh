@@ -13,5 +13,5 @@ blood build console.run \
   --target wasm32-unknown-unknown
 
 cp "$tmp/app.wasm" public/app.wasm
-cp ../../example/vendor/blood-dom.min.js public/blood-dom.js
+cp ../git/vendor/blood-dom.min.js public/blood-dom.js
 cp ../../src/opfs.blood.js public/opfs.blood.js

@@ -1,2 +1,2 @@
 package.lock linguist-generated
-example/vendor/** linguist-vendored
+examples/git/vendor/** linguist-vendored

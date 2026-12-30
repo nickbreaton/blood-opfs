@@ -1,8 +1,8 @@
 node_modules/
-example/public/app.wasm
-example/public/blood-dom.js
-example/serve
-example/public/opfs.blood.js
+examples/git/public/app.wasm
+examples/git/public/blood-dom.js
+examples/git/serve
+examples/git/public/opfs.blood.js
 .github/social/.bloodshot/
 examples/sqlite/public/app.wasm
 examples/sqlite/public/blood-dom.js
