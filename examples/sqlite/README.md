@@ -22,3 +22,5 @@ Both examples use the [shared page adapter](../page/README.md) to run Blood Web 
 - [seed.blood](seed.blood) builds the sample data in memory, then saves it to OPFS in one write.
 
 Only one tab can open the database at a time.
+
+With Playwright installed and the console running, run `node large-patch.test.mjs http://127.0.0.1:5194/` to check large results and subsequent updates.
