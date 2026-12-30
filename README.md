@@ -4,17 +4,11 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
 ## Use it
 
-1. **Add the package** to `package.blood`, then run `blood pkg lock`.
+1. **Add the package** in your package's folder, with a full commit SHA from `main`.
 
-   ```blood
-   deps: [Dep {
-       name: "opfs"
-       source: .Git { url: "https://github.com/nickbreaton/blood-opfs.git", branch: "main" }
-       allow_ffi: true
-   }]
+   ```sh
+   blood pkg add github:nickbreaton/blood-opfs@<sha> --name opfs --allow-ffi
    ```
-
-   `allow_ffi` lets the layer call its JavaScript file, which you add in step 3.
 
 2. **Provide OPFS** in the functions you export to JavaScript.
 
