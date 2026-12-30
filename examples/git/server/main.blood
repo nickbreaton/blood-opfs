@@ -78,9 +78,10 @@ priv fn forward_git(request: http.Request) -> http.Outcome {
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let public_dir = if args.len() > 1u64 { args[1].clone() } else { "public" }
+        let public_dir = if args.len() > 0u64 { args[0].clone() } else { "public" }
         provide {
             http.DnsLookup,
+            tls.Unaudited,
             http.PipeLane.Live(http.PipeConfig {}),
             // Server features this example does not use.
             http.WorkerLane.None, http.SseHub.None, http.Ticker.None,

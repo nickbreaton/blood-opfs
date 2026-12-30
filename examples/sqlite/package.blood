@@ -1,18 +1,19 @@
 Package {
     name: "console",
     src: ".",
-    caps: [.Fs, .Clock, .Stdio],
+    caps: [.Fs, .Clock, .Random, .Stdio],
     deps: [
+        Dep { name: "page" },
         Dep {
             name: "web",
             source: .Git {
                 url: "https://github.com/anomalyco/blood-web.git",
-                rev: "49f7dca595840836a4edbdd2894113de9f5e3cd0",
+                rev: "ee5ec14da32089ee03661d3a3d1ed34ccf222d48",
                 path: "pkg/web",
             },
             caps: [],
         },
-        Dep { name: "bsqlite", source: .Blood, caps: [.Fs, .Clock, .Stdio] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Fs, .Clock, .Random, .Stdio] },
         Dep { name: "opfs", allow_ffi: true },
     ],
     ffi: Ffi {

@@ -1,7 +1,6 @@
 import {createHost} from './blood-dom.js'
 import {BloodOpfs} from './opfs.blood.js'
 
-const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const bytes = (ptr, len) => new Uint8Array(blood.memory.buffer, ptr, len)
 
@@ -9,8 +8,7 @@ const bytes = (ptr, len) => new Uint8Array(blood.memory.buffer, ptr, len)
 let sendEvent
 const events = new ReadableStream({
   start(queue) {
-    sendEvent = (id, payload = '') =>
-      queue.enqueue({id, payload: typeof payload === 'string' ? encoder.encode(payload) : payload})
+    sendEvent = payload => queue.enqueue(payload)
   },
 }).getReader()
 
@@ -26,17 +24,16 @@ addEventListener('keydown', event => {
   }
 }, true)
 
-const host = createHost(document.body, (slot, kind, payload) => sendEvent(slot, payload), document, () => {}, () => {})
+const host = createHost(document.body, sendEvent)
 
 // Functions Blood calls. `Suspending` pauses Blood until the promise resolves.
 let event
 const imports = {
   page_next_event: new WebAssembly.Suspending(async () => {
     event = (await events.read()).value
-    return BigInt(event.payload.length)
+    return BigInt(event.length)
   }),
-  page_event_id: () => event.id,
-  page_event_take(ptr, len) { bytes(ptr, len).set(event.payload) },
+  page_event_take(ptr, len) { bytes(ptr, len).set(event) },
   page_patch(ptr, len) {
     host.apply(bytes(ptr, len).slice())
     document.documentElement.style.visibility = 'visible'

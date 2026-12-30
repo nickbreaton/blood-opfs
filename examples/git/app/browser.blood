@@ -15,18 +15,18 @@ priv fn image_url(bytes: [u8], mime: str) -> str needs { Images } {
     std.text.from_utf8_lossy(out.view_of()[0..length.to_u64()])
 }
 
-priv fn clear_preview_image(mut cmds: web.Cmds<Msg>) {
+priv fn clear_preview_image(mut cmds: Commands) {
     cmds.port("preview", "")
 }
 
-priv fn scroll_tree_to_top(mut cmds: web.Cmds<Msg>) {
+priv fn scroll_tree_to_top(mut cmds: Commands) {
     cmds.port("filesTree", "top")
 }
 
-priv fn scroll_preview_to_top(mut cmds: web.Cmds<Msg>) {
+priv fn scroll_preview_to_top(mut cmds: Commands) {
     cmds.port("fileText", "top")
 }
 
-priv fn show_path_end(mut cmds: web.Cmds<Msg>) {
+priv fn show_path_end(mut cmds: Commands) {
     cmds.port("path", "end")
 }

@@ -37,7 +37,7 @@ priv fn history_summary(sha: str, count: u64) -> str {
 }
 
 /// Switches to one repository and shows its top-level files.
-priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn show_repo(mut state: AppState, id: str, mut cmds: Commands) needs { std.sys.Fs } {
     let found_idx = find_repo_index(state, id) ?? return
     if state.current_id != id {
         if current_index(state) is .Some(previous) {
@@ -57,7 +57,7 @@ priv fn show_repo(mut state: AppState, id: str, mut cmds: web.Cmds<Msg>) needs {
 }
 
 /// Reads the top level, then every folder that was already open.
-priv fn reload_tree(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn reload_tree(mut state: AppState, mut cmds: Commands) needs { std.sys.Fs } {
     let old = std.mem.replace(mut state.tree, [TreeItem { name: "", path: "", is_dir: true }])
     open_folder(mut state, 0u64, mut cmds)
     // Parents always come before their children.
@@ -73,7 +73,7 @@ priv fn reload_tree(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sy
 }
 
 /// Reads a folder's children the first time it opens. The top level is `tree[0]`.
-priv fn open_folder(mut state: AppState, index: u64, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+priv fn open_folder(mut state: AppState, index: u64, mut cmds: Commands) needs { std.sys.Fs } {
     state.tree_revision += 1u64
     let children = match read_directory(state.current_id, state.tree[index].path) {
         .Ok(value) => value,
@@ -89,7 +89,7 @@ priv fn open_folder(mut state: AppState, index: u64, mut cmds: web.Cmds<Msg>) ne
     state.tree[index].last_child = state.tree.len()
 }
 
-priv fn close_file(mut state: AppState, mut cmds: web.Cmds<Msg>) {
+priv fn close_file(mut state: AppState, mut cmds: Commands) {
     state.preview_revision += 1u64
     state.active_path = ""
     state.preview = Preview.none()
@@ -105,7 +105,7 @@ priv fn open_history(mut state: AppState) {
 }
 
 /// Switches commits, keeping the open file and folders where they still exist.
-priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: Commands) needs { Images, std.sys.Fs } {
     let repo_idx = current_index(state) ?? return
     let id = state.repos[repo_idx].id.clone()
     let result = match checkout(id, hash) {
@@ -130,7 +130,7 @@ priv fn checkout_revision(mut state: AppState, hash: str, mut cmds: web.Cmds<Msg
 }
 
 /// Asks first, then deletes the open repository and shows the next saved one.
-priv fn delete_current_repo(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Page } {
+priv fn delete_current_repo(mut state: AppState, mut cmds: Commands) needs { std.sys.Fs, Page } {
     let id = state.current_id.clone()
     if id.is_empty() { return }
     let question = "Remove the local copy of ${current_repo_name(state)}?"

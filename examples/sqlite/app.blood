@@ -1,9 +1,9 @@
 /// The console's state, and what each click or keystroke does to it.
 namespace console
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Msg {
-    SqlInput
+    SqlInput(str)
     Run
     OpenTable(u64)
     Seed
@@ -45,9 +45,9 @@ pub struct State {
     pub browse: bool = false,
 }
 
-pub fn on(mut state: State, move message: Msg, event: web.Event, mut _cmds: web.Cmds<Msg>) -> bool {
+pub fn on(mut state: State, move message: Msg) {
     match message {
-        .SqlInput => { state.sql = event.value.clone() }
+        .SqlInput(value) => { state.sql = value.clone() }
         .Run => {
             if !state.sql.trim().is_empty() { state.action = .Run }
         }
@@ -60,5 +60,4 @@ pub fn on(mut state: State, move message: Msg, event: web.Event, mut _cmds: web.
         .Reopen => { state.action = .Reopen }
         .Tables => { state.browse = true }
     }
-    true
 }

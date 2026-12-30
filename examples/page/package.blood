@@ -1,0 +1,16 @@
+Package {
+    name: "page",
+    src: ".",
+    caps: [],
+    deps: [
+        Dep {
+            name: "web",
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git",
+                rev: "ee5ec14da32089ee03661d3a3d1ed34ccf222d48",
+                path: "pkg/web",
+            },
+            caps: [],
+        },
+    ],
+}

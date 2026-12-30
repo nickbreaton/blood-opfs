@@ -102,7 +102,7 @@ priv fn find_clone(state: AppState, number: u32) -> Option<u64> {
 }
 
 /// Resumes clones that a refresh interrupted.
-pub fn resume_saved_clones(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs } {
+pub fn resume_saved_clones(mut state: AppState, mut cmds: Commands) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list("/") catch { std.sys.IoError { .. } => return }
     for entry in entries {
         let text = std.sys.Fs.read_text("${entry.name}/download/request") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
@@ -144,7 +144,7 @@ priv fn unlock_clone(mut job: CloneJob) needs { std.sys.Fs } {
 }
 
 /// Starts a clone, or continues one of the same URL that stopped.
-priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http, Page } {
+priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: Commands) needs { std.sys.Fs, Http, Page } {
     let url = match parse_repo_url(repository_url) {
         .Ok(value) => value,
         .Err(message) => {
@@ -174,7 +174,7 @@ priv fn start_clone(mut state: AppState, repository_url: str, mut cmds: web.Cmds
     state.clones.push(move job)
 }
 
-priv fn resume_clone(mut state: AppState, number: u32, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http, Page } {
+priv fn resume_clone(mut state: AppState, number: u32, mut cmds: Commands) needs { std.sys.Fs, Http, Page } {
     let i = find_clone(state, number) ?? return
     match state.clones[i].step {
         .Waiting(_) | .Stopped(_) => (),
@@ -198,7 +198,7 @@ priv fn resume_clone(mut state: AppState, number: u32, mut cmds: web.Cmds<Msg>) 
 }
 
 /// Starts whatever is still missing.
-priv fn next_step(mut job: CloneJob, mut cmds: web.Cmds<Msg>) needs { Http } {
+priv fn next_step(mut job: CloneJob, mut cmds: Commands) needs { Http } {
     job.download = Download {}
     let .Some(request) = job.request else {
         job.step = .Connect
@@ -222,7 +222,7 @@ priv fn next_step(mut job: CloneJob, mut cmds: web.Cmds<Msg>) needs { Http } {
 }
 
 /// Applies one event to its clone. Returns whether the page should redraw.
-pub fn update_clone(mut state: AppState, number: u32, event: CloneEvent, mut cmds: web.Cmds<Msg>) -> bool needs { Images, std.sys.Fs, Http, Page } {
+pub fn update_clone(mut state: AppState, number: u32, event: CloneEvent, mut cmds: Commands) -> bool needs { Images, std.sys.Fs, Http, Page } {
     // The toast may have been closed while this event was on its way.
     let i = find_clone(state, number) ?? return false
     try {
@@ -328,7 +328,7 @@ priv fn finish_clone(mut job: CloneJob) -> Manifest needs { std.sys.Fs, Page } f
 }
 
 /// Stops the current request, then waits to retry unless that would not help.
-priv fn stop_clone(mut job: CloneJob, message: str, reason: StopReason, mut cmds: web.Cmds<Msg>) needs { std.sys.Fs, Http } {
+priv fn stop_clone(mut job: CloneJob, message: str, reason: StopReason, mut cmds: Commands) needs { std.sys.Fs, Http } {
     Http.cancel(job.number)
     abandon_pack(mut job.download)
     job.download = Download {}

@@ -1,16 +1,23 @@
 /// The program the page runs. This is where the example chooses its filesystem.
 namespace viewer
 
+// Page notifications shared with public/app.js.
+const TIMEOUT: u32 = 2u32
+const CANCEL: u32 = 3u32
+const IMAGE_ERROR: u32 = 4u32
+
 /// The browser page. `next` pauses Blood until the page sends an event, then
 /// returns the size of its payload.
 priv shareable extern service Page {
     fn next() -> i64 = "view_next_event"
-    /// 0 for a DOM event, otherwise the kind of Blood Web host notification.
+    /// 0 for a DOM event, otherwise a page notification.
     fn kind() -> u32 = "view_event_kind"
-    /// The event handler's slot, or the id of the request being answered.
+    /// The timer or download id for non-DOM events.
     fn id() -> u32 = "view_event_id"
     fn take(mut payload: [u8]) = "view_event_take"
     fn patch(bytes: [u8]) = "view_patch"
+    fn timeout(id: u32, ms: u32) = "view_timeout"
+    fn port(data: [u8]) = "view_port"
     /// Shows the browser's own confirmation. Returns 1 for OK and 0 for Cancel.
     fn confirm(question: [u8]) -> u32 = "view_confirm"
     /// Call this in long loops so the page can paint and scroll.
@@ -22,42 +29,72 @@ priv shareable extern service Page {
 @export("run")
 pub fn run() {
     provide { opfs.Fs, Images, Http, Page } {
-        let island = web.IslandHost.new<AppState, Msg>(AppState {})
-        // Patches vary in size, so read them from the island instead of a fixed buffer.
-        let unused: Vec<u8> = []
-
-        initialize(mut island.state, mut island.cmds)
-        let first = island.begin_view()
-        draw(island.state, mut first)
-        let _ = island.mount(move first, mut unused)
-        Page.patch(island.ops.to_vec())
-
+        let island = page.open(app(), AppState {})
+        let cmds = Commands {}
+        initialize(mut island.state, mut cmds)
+        let dirty = true
         while true {
+            if dirty { Page.patch(page.render(mut island, app(), AppState {})) }
+            dirty = true
+            for command in cmds.pending {
+                match command {
+                    .Timeout(id, ms) => Page.timeout(id, ms),
+                    .Port(data) => Page.port(std.bytes.of_str(data).view_of()),
+                }
+            }
+            cmds.pending.clear()
             let payload = Vec.filled<u8>(Page.next().to_u64(), 0u8)
             Page.take(mut payload)
-
-            island.ops.clear()
-            if Page.kind() == 0u32 {
-                let _ = island.dispatch(Page.id(), std.text.from_utf8_lossy(payload), on, draw, mut unused)
-                // The click may have asked for repository work. Do it, then redraw.
-                let action = std.mem.replace(mut island.state.action, RepoAction.None)
-                if action is .None { } else {
-                    run_action(mut island.state, move action, mut island.cmds)
-                    let _ = island.settle(true, on, draw, mut unused)
+            let kind = Page.kind()
+            let id = Page.id()
+            if kind == 0u32 {
+                if page.event(mut island, app(), payload, AppState {}) is .Some(msg) {
+                    on(mut island.state, move msg, mut cmds)
+                    let action = std.mem.replace(mut island.state.action, RepoAction.None)
+                    run_action(mut island.state, move action, mut cmds)
                 }
-            } else {
-                island.cmds.clear()
-                let changed = if Page.kind() == HTTP_CHUNK {
-                    update_clone(mut island.state, Page.id(), .Chunk(payload), mut island.cmds)
-                } else if Page.kind() == HTTP_END {
-                    update_clone(mut island.state, Page.id(), .End(std.text.from_utf8_lossy(payload)), mut island.cmds)
-                } else {
-                    let event = web.HostEvent.decode(Page.kind(), Page.id(), std.text.from_utf8_lossy(payload))
-                    notify(mut island.state, event, mut island.cmds)
+            } else if kind == HTTP_CHUNK {
+                dirty = update_clone(mut island.state, id, .Chunk(payload), mut cmds)
+            } else if kind == HTTP_END {
+                dirty = update_clone(mut island.state, id, .End(std.text.from_utf8_lossy(payload)), mut cmds)
+            } else if kind == TIMEOUT {
+                if id < FIRST_MESSAGE_TIMER {
+                    dirty = update_clone(mut island.state, id, .Timer, mut cmds)
+                } else if id == FIRST_MESSAGE_TIMER + island.state.status_number {
+                    island.state.status = ""
                 }
-                let _ = island.settle(changed, on, draw, mut unused)
+            } else if kind == CANCEL {
+                on(mut island.state, .CloseHistory, mut cmds)
+            } else if kind == IMAGE_ERROR && std.text.from_utf8_lossy(payload) == island.state.preview.image_url {
+                on(mut island.state, .ImageFailed, mut cmds)
             }
-            if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
         }
     }
+}
+
+priv enum Command {
+    Timeout(u32, u32)
+    Port(str)
+}
+
+pub struct Commands {
+    pending: Vec<Command> = []
+}
+
+pub fn Commands.timeout(mut cmds: Commands, id: u32, ms: u32) {
+    cmds.pending.push(.Timeout(id, ms))
+}
+
+pub fn Commands.port(mut cmds: Commands, id: str, data: str) {
+    cmds.pending.push(.Port("$id\n$data"))
+}
+
+priv fn app() -> web.App<u64, Msg, u64> {
+    web.App.from("page", page.init, draw_page, page.route<AppState, Msg>)
+}
+
+priv fn draw_page(slot: u64, mut v: web.View<Msg>) {
+    let model = std.hot.box_take<page.Model<AppState, Msg>>(slot)
+    draw(model.state, mut v)
+    std.hot.box_put(slot, move model)
 }

@@ -141,7 +141,7 @@ const IMAGE_LIMIT_MIB: u64 = 16u64
 const BYTES_PER_MIB: u64 = 1024u64 * 1024u64
 
 /// Opens the top-level README.md, if there is one.
-priv fn show_readme(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn show_readme(mut state: AppState, mut cmds: Commands) needs { Images, std.sys.Fs } {
     for item in state.tree {
         if item.is_dir || std.text.ascii_lower_str(item.path) != "readme.md" { continue }
         let path = item.path.clone()
@@ -151,7 +151,7 @@ priv fn show_readme(mut state: AppState, mut cmds: web.Cmds<Msg>) needs { Images
 }
 
 /// Loads one file through Git and prepares its preview.
-priv fn show_file(mut state: AppState, path: str, mut cmds: web.Cmds<Msg>) needs { Images, std.sys.Fs } {
+priv fn show_file(mut state: AppState, path: str, mut cmds: Commands) needs { Images, std.sys.Fs } {
     state.tree_revision += 1u64 // The selected file is highlighted.
     state.preview_revision += 1u64
     let bytes = match read_file(state.current_id, path) {

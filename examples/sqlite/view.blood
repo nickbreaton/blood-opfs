@@ -5,14 +5,13 @@ pub fn draw(state: State, mut view: web.View<Msg>) {
     let ready = !state.opening && !state.seeding && state.problem.is_empty()
     draw_header(state, ready, mut view)
     draw_setup(state, !ready, mut view)
-    view.section { view =>
-        view.id("workspace")
-        view.bool_attr("hidden", !ready)
+    view.section(id: "workspace") { view =>
+        if !ready { view.attr("hidden", "") }
         draw_nav(state, mut view)
-        view.main_el { view =>
+        view.main { view =>
             view.class(if state.browse { "browse" } else { "" })
             draw_sidebar(state, mut view)
-            view.article { view =>
+            view.el("article") { view =>
                 draw_status(state, mut view)
                 if !state.ran.is_empty() {
                     view.memo(1u64, state.revision) { subtree => draw_output(state.output, mut subtree) }
@@ -24,52 +23,45 @@ pub fn draw(state: State, mut view: web.View<Msg>) {
 
 priv fn draw_header(state: State, ready: bool, mut view: web.View<Msg>) {
     view.header { view =>
-        view.form { view =>
-            view.on_submit(Msg.Run)
-            view.textarea { view =>
-                view.id("sql")
+        view.form("Run", "", { move _form => .Run }) { view =>
+            view.el("textarea", id: "sql") { view =>
                 view.attr("rows", "1")
-                view.aria_label("SQL")
-                view.placeholder("SELECT * FROM orders")
+                view.attr("aria-label", "SQL")
+                view.attr("placeholder", "SELECT * FROM orders")
                 view.attr("autocapitalize", "none")
                 view.attr("autocorrect", "off")
                 view.attr("autocomplete", "off")
                 view.attr("spellcheck", "false")
-                view.prop_str("value", state.sql.clone())
-                view.on_input(Msg.SqlInput)
+                view.value(state.sql)
+                view.on(web.INPUT) { ev => .Some(.SqlInput(ev.value.clone())) }
             }
-            view.button { view =>
-                view.bool_attr("disabled", !ready || state.running || state.sql.trim().is_empty())
-                view.text("Run")
-            }
+            view.submit("Run", disabled: !ready || state.running || state.sql.trim().is_empty())
         }
     }
 }
 
 /// Fills the page while there is no database to query.
 priv fn draw_setup(state: State, visible: bool, mut view: web.View<Msg>) {
-    view.section { view =>
-        view.id("empty")
-        view.bool_attr("hidden", !visible)
+    view.section(id: "empty") { view =>
+        if !visible { view.attr("hidden", "") }
         view.h1 { view => view.text(if state.seeding { "Creating the database" } else if state.problem.is_empty() { "Opening the database" } else { "Could not open the database" }) }
         view.p { view =>
             view.class("lede")
-            view.role("status")
+            view.attr("role", "status")
             view.text(if state.seeding { "Adding about a million rows to this browser's bsqlite database." } else { state.problem.clone() })
         }
         if state.seeding {
-            view.el("progress") { view =>
-                view.aria_label("Creating the database")
+            view.el("progress", label: "Creating the database") { view =>
                 view.attr("max", "$EXPECTED_ROWS")
                 view.attr("value", "${state.seeded_rows}")
             }
             view.p { view =>
                 view.class("hint")
-                view.aria_hidden()
+                view.attr("aria-hidden", "true")
                 view.text("${grouped(state.seeded_rows)} rows")
             }
         } else if !state.problem.is_empty() {
-            view.button { view =>
+            view.el("button") { view =>
                 view.class("primary")
                 view.on_click(if state.locked { Msg.Reopen } else { Msg.Seed })
                 view.text(if state.locked { "Try again" } else { "Seed again" })
@@ -80,20 +72,18 @@ priv fn draw_setup(state: State, visible: bool, mut view: web.View<Msg>) {
 
 priv fn draw_nav(state: State, mut view: web.View<Msg>) {
     view.nav { view =>
-        view.button { view =>
-            view.id("tables")
-            view.bool_attr("hidden", state.browse)
+        view.el("button", id: "tables") { view =>
+            if state.browse { view.attr("hidden", "") }
             view.on_click(Msg.Tables)
             view.text("‹ Tables")
         }
-        view.strong { view => view.text(DATABASE) }
+        view.el("strong") { view => view.text(DATABASE) }
         view.span { view =>
             view.class("dim")
             view.text(megabytes(state.size))
         }
-        view.button { view =>
-            view.id("seed")
-            view.bool_attr("disabled", state.running)
+        view.el("button", id: "seed") { view =>
+            if state.running { view.attr("disabled", "") }
             view.on_click(Msg.Seed)
             view.text("Seed again")
         }
@@ -101,12 +91,10 @@ priv fn draw_nav(state: State, mut view: web.View<Msg>) {
 }
 
 priv fn draw_sidebar(state: State, mut view: web.View<Msg>) {
-    view.aside { view =>
-        view.aria_label("Tables")
+    view.aside(label: "Tables") { view =>
         view.h2 { view => view.text("Tables") }
         for i in 0..state.tables.len() {
-            view.button { view =>
-                view.key(state.tables[i].clone())
+            view.el("button", key: state.tables[i].clone()) { view =>
                 view.on_click(Msg.OpenTable(i))
                 view.text(state.tables[i].clone())
             }
@@ -117,13 +105,11 @@ priv fn draw_sidebar(state: State, mut view: web.View<Msg>) {
 priv fn draw_status(state: State, mut view: web.View<Msg>) {
     view.div { view =>
         view.class("path")
-        view.span { view =>
-            view.id("path")
+        view.span(id: "path") { view =>
             view.text(if state.ran.is_empty() { "Run a query or choose a table" } else { state.ran.clone() })
         }
-        view.span { view =>
-            view.id("size")
-            view.role("status")
+        view.span(id: "size") { view =>
+            view.attr("role", "status")
             view.text(if state.running { "Running…" } else if state.ran.is_empty() { "" } else { summary(state) })
         }
     }
@@ -140,15 +126,14 @@ priv fn summary(state: State) -> str {
 }
 
 priv fn draw_output(output: Output, mut view: web.View<Msg>) {
-    view.div { view =>
-        view.id("output")
+    view.div(id: "output") { view =>
         view.attr("tabindex", "0")
-        view.aria_label("Results")
+        view.attr("aria-label", "Results")
         if !output.error.is_empty() {
             view.p { view =>
                 view.class("error")
-                view.role("alert")
-                view.text(output.error.clone())
+                view.attr("role", "alert")
+                view.text(output.error)
             }
         } else if output.columns.is_empty() {
             view.p { view => view.text(finished_message(output)) }
@@ -168,28 +153,28 @@ priv fn finished_message(output: Output) -> str {
 }
 
 priv fn draw_table(output: Output, mut view: web.View<Msg>) {
-    view.table { view =>
-        view.thead { view =>
-            view.tr { view =>
+    view.el("table") { view =>
+        view.el("thead") { view =>
+            view.el("tr") { view =>
                 for name in output.columns {
-                    view.th { view =>
+                    view.el("th") { view =>
                         view.attr("scope", "col")
-                        view.text(name.clone())
+                        view.text(name)
                     }
                 }
             }
         }
-        view.tbody { view =>
+        view.el("tbody") { view =>
             for row in output.rows {
-                view.tr { view =>
+                view.el("tr") { view =>
                     for cell in row {
-                        view.td { view =>
+                        view.el("td") { view =>
                             match cell.kind {
                                 .Null => view.class("null"),
                                 .Number => view.class("number"),
                                 .Text => (),
                             }
-                            view.text(cell.text.clone())
+                            view.text(cell.text)
                         }
                     }
                 }

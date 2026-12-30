@@ -1,0 +1,63 @@
+/// Bridge v4's synchronous dispatcher to a page loop that can suspend for OPFS.
+namespace page
+
+pub struct Host<S> {
+    pub state: S
+    handle: u64
+    slot: u64
+}
+
+pub struct Model<S, M> {
+    pub state: S
+    pub message: Option<M> = .None
+}
+
+pub fn init(move slot: u64) -> u64 { slot }
+
+/// Let the page finish filesystem work before rendering the next frame.
+pub fn route<S: std.Storable, M: std.Storable>(mut slot: u64, move msg: M, mut cmds: web.Cmds<M>) {
+    let model = std.hot.box_take<Model<S, M>>(slot)
+    model.message = .Some(move msg)
+    std.hot.box_put(slot, move model)
+    cmds.skip_draw()
+}
+
+pub fn open<S: std.Storable, M: std.Storable>(app: web.App<u64, M, u64>, move state: S) -> Host<S> {
+    let slot = std.hot.box_new<Model<S, M>>(Model { state: move state })
+    let empty: Vec<u8> = []
+    let out = Vec.filled<u8>(1u64, 0u8)
+    let handle = web.host.dispatch_bare(app, web.internal.HOST_INIT, 0u64, 0u32, empty, mut out)
+    let w = web.WireOut.new()
+    w.str("page")
+    w.u8(0u8)
+    w.bytes(web.encode<u64>(slot))
+    let _ = web.host.dispatch_bare(app, web.internal.HOST_OPEN, handle, 0u32, w.into_vec(), mut out)
+    let model = std.hot.box_take<Model<S, M>>(slot)
+    Host { state: move model.state, handle, slot }
+}
+
+pub fn event<S: std.Storable, M: std.Storable>(mut h: Host<S>, app: web.App<u64, M, u64>, input: [u8], move blank: S) -> Option<M> {
+    let state = std.mem.replace(mut h.state, move blank)
+    std.hot.box_put<Model<S, M>>(h.slot, Model { state: move state })
+    let out: Vec<u8> = []
+    let _ = web.host.dispatch_bare(app, web.internal.HOST_EVENT, h.handle, 0u32, input, mut out)
+    let model = std.hot.box_take<Model<S, M>>(h.slot)
+    h.state = move model.state
+    move model.message
+}
+
+pub fn render<S: std.Storable, M: std.Storable>(mut h: Host<S>, app: web.App<u64, M, u64>, move blank: S) -> Vec<u8> {
+    let state = std.mem.replace(mut h.state, move blank)
+    std.hot.box_put<Model<S, M>>(h.slot, Model { state: move state })
+    let empty: Vec<u8> = []
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n = web.host.dispatch_bare(app, web.internal.HOST_COMMIT, h.handle, 0u32, empty, mut out)
+    let model = std.hot.box_take<Model<S, M>>(h.slot)
+    h.state = move model.state
+    if n > out.len() {
+        out = Vec.filled<u8>(n, 0u8)
+        let _ = web.host.dispatch_bare(app, web.internal.HOST_READ, h.handle, 0u32, empty, mut out)
+    }
+    out.truncate(n)
+    move out
+}

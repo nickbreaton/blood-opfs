@@ -15,6 +15,8 @@ Open http://127.0.0.1:5194/ in a browser that supports WebAssembly JSPI. The fir
 
 ## Where to look
 
+Both examples use the [shared page adapter](../page/README.md) to run Blood Web v4 with OPFS.
+
 - [wasm.blood](wasm.blood) is the entry point. It provides `opfs.Fs` once, around the whole program, and keeps one database connection open.
 - [database.blood](database.blood) runs SQL with `bsqlite` and reads up to 500 rows of the result.
 - [seed.blood](seed.blood) builds the sample data in memory, then saves it to OPFS in one write.

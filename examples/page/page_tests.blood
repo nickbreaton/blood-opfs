@@ -1,0 +1,21 @@
+namespace page
+
+priv fn draw_test_page(slot: u64, mut view: web.View<u64>) {
+    let model = std.hot.box_take<Model<str, u64>>(slot)
+    view.div { v => v.text(model.state) }
+    std.hot.box_put(slot, move model)
+}
+
+test "large patches are read without committing twice and state survives dispatch" {
+    let app = web.App.from("page", init, draw_test_page, route<str, u64>)
+    let text = std.text.from_utf8_lossy(Vec.filled<u8>(8192u64, 97u8))
+    let host = open(app, text.clone())
+    let first = render(mut host, app, "")
+    assert first.len() > 8192u64
+    assert host.state == text
+    let unchanged = render(mut host, app, "")
+    assert unchanged.len() < 4096u64
+    host.state = "updated"
+    let changed = render(mut host, app, "")
+    assert changed.len() > unchanged.len()
+}

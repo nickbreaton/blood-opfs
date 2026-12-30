@@ -1,9 +1,7 @@
 import {createHost} from './blood-dom.js'
 import {BloodOpfs} from './opfs.blood.js'
 
-// Built-in Blood Web commands and notifications this app uses.
-const CLIENT_COMMAND = Object.freeze({TIMEOUT: 2, PORT: 30})
-const HOST_NOTIFY = Object.freeze({TIMEOUT: 2})
+const TIMEOUT = 2, CANCEL = 3, IMAGE_ERROR = 4
 // This app's own notifications, for downloads.
 const HTTP_CHUNK = 1001, HTTP_END = 1002
 const DOM_EVENT = 0
@@ -48,42 +46,30 @@ function syncModal(dialog) {
   }
 }
 
-window.__bw_hooks = {
-  modal: {
-    mounted(dialog, ctx) {
-      dialog.addEventListener('cancel', event => {
-        event.preventDefault()
-        ctx.push('cancel')
-      })
-      syncModal(dialog)
-    },
-    updated: syncModal,
-  },
-  imagePreview: {
-    mounted(image, ctx) {
-      image.onerror = () => {
-        const url = image.getAttribute('src')
-        if (!url) return
-        releaseImage(image)
-        ctx.push('error', url)
-      }
-    },
-    onPort(image, url) {
-      releaseImage(image)
-      if (url) image.src = url
-    },
-    destroyed: releaseImage,
-  },
-}
+document.addEventListener('cancel', event => {
+  if (event.target.id !== 'historyDialog') return
+  event.preventDefault()
+  sendEvent(CANCEL, 0)
+}, true)
 
-// Blood Web's mountWasm handles commands itself, but it only accepts modules
-// without imports. This app imports OPFS, so it handles the two it uses.
+document.addEventListener('error', event => {
+  const image = event.target
+  if (image.id !== 'preview') return
+  const url = image.getAttribute('src')
+  if (!url) return
+  releaseImage(image)
+  sendEvent(IMAGE_ERROR, 0, url)
+}, true)
+
 function deliverPort(message) {
   const separator = message.indexOf('\n')
   const element = document.getElementById(message.slice(0, separator))
   const data = message.slice(separator + 1)
-  const hook = host.activeHooks.get(element)
-  if (hook?.mounted && hook.hook?.onPort) return hook.hook.onPort(element, data, hook.ctx)
+  if (element?.id === 'preview') {
+    releaseImage(element)
+    if (data) element.src = data
+    return
+  }
   // A missing or unmounted preview cannot take ownership of the image URL.
   if (data.startsWith('blob:')) return URL.revokeObjectURL(data)
   if (!element) return
@@ -91,18 +77,7 @@ function deliverPort(message) {
   if (data === 'end') element.scrollLeft = element.scrollWidth
 }
 
-function handleClientCommand(kind, reqId, payload) {
-  const value = decoder.decode(payload)
-  if (kind === CLIENT_COMMAND.TIMEOUT) {
-    setTimeout(() => sendEvent(HOST_NOTIFY.TIMEOUT, reqId), Number(value))
-  } else if (kind === CLIENT_COMMAND.PORT) {
-    deliverPort(value)
-  }
-}
-
-const host = createHost(document.body,
-  (slot, kind, payload) => sendEvent(DOM_EVENT, slot, payload),
-  document, handleClientCommand, sendEvent)
+const host = createHost(document.body, payload => sendEvent(DOM_EVENT, 0, payload))
 
 // ---------------------------------------------------------------------------
 // Functions Blood calls. `Suspending` pauses Blood until the promise resolves.
@@ -139,8 +114,12 @@ const imports = {
   view_event_kind: () => event.kind,
   view_event_id: () => event.id,
   view_event_take(ptr, len) { bytes(ptr, len).set(event.payload) },
+  view_timeout: (id, ms) => setTimeout(() => sendEvent(TIMEOUT, id), ms),
+  view_port: (ptr, len) => deliverPort(text(ptr, len)),
   view_patch(ptr, len) {
     host.apply(bytes(ptr, len).slice())
+    const dialog = document.getElementById('historyDialog')
+    if (dialog) syncModal(dialog)
     document.documentElement.style.visibility = 'visible'
   },
   view_confirm: (ptr, len) => Number(confirm(text(ptr, len))),

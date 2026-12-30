@@ -9,8 +9,6 @@ const GATE: str = "console.lock"
 /// returns the size of its payload.
 priv shareable extern service Page {
     fn next() -> i64 = "page_next_event"
-    /// The event handler's slot.
-    fn id() -> u32 = "page_event_id"
     fn take(mut payload: [u8]) = "page_event_take"
     fn patch(bytes: [u8]) = "page_patch"
     /// Pauses Blood until the browser has painted the last patch.
@@ -33,12 +31,8 @@ const PATIENCE_MS: f64 = 3000.0
 @export("run")
 pub fn run() {
     provide { opfs.Fs, Page } {
-        let island = web.IslandHost.new<State, Msg>(State {})
-        let unused: Vec<u8> = []
-        let first = island.begin_view()
-        draw(island.state, mut first)
-        let _ = island.mount(move first, mut unused)
-        Page.patch(island.ops.to_vec())
+        let island = page.open(app(), State {})
+        redraw(mut island)
 
         let gate = std.sys.Fs.open(GATE, .ReadWriteCreate) catch {
             std.sys.IoError { .. } => {
@@ -72,7 +66,7 @@ priv fn share(gate: std.os.Fd) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.lock(gate, .Shared)) is .Ok(_)
 }
 
-priv fn create_database(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, Page } {
+priv fn create_database(mut island: page.Host<State>) needs { std.sys.Fs, Page } {
     island.state = State { seeding: true }
     redraw(mut island)
     Page.paint()
@@ -92,7 +86,7 @@ priv fn create_database(mut island: web.IslandHost<State, Msg>) needs { std.sys.
 }
 
 /// Keeps one connection open, so transactions and temporary tables work across runs.
-priv fn run_session(mut island: web.IslandHost<State, Msg>, gate: std.os.Fd) needs { std.sys.Fs, Page } {
+priv fn run_session(mut island: page.Host<State>, gate: std.os.Fd) needs { std.sys.Fs, Page } {
     // Trusted skips checking every page on open. Only `seed` creates this file.
     let db = open_database() catch {
         e => {
@@ -152,7 +146,7 @@ priv fn run_patiently(mut db: bsqlite.Database, sql: str) -> Output needs { std.
 }
 
 /// Returns true, with the gate claimed, when the user asked for a new database.
-priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Database, gate: std.os.Fd) -> bool needs { std.sys.Fs, Page } {
+priv fn use_database(mut island: page.Host<State>, mut db: bsqlite.Database, gate: std.os.Fd) -> bool needs { std.sys.Fs, Page } {
     island.state.problem = ""
     island.state.opening = false
     refresh(mut island.state, mut db)
@@ -198,19 +192,26 @@ priv fn refresh(mut state: State, mut db: bsqlite.Database) needs { std.sys.Fs }
 }
 
 /// Waits for one event, updates the page, and returns any database work it asked for.
-priv fn next_action(mut island: web.IslandHost<State, Msg>) -> Action needs { Page } {
+priv fn next_action(mut island: page.Host<State>) -> Action needs { Page } {
     let payload = Vec.filled<u8>(Page.next().to_u64(), 0u8)
     Page.take(mut payload)
-    let unused: Vec<u8> = []
-    island.ops.clear()
-    let _ = island.dispatch(Page.id(), std.text.from_utf8_lossy(payload), on, draw, mut unused)
-    if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
+    if page.event(mut island, app(), payload, State {}) is .Some(msg) {
+        on(mut island.state, move msg)
+        redraw(mut island)
+    }
     std.mem.replace(mut island.state.action, Action.None)
 }
 
-priv fn redraw(mut island: web.IslandHost<State, Msg>) needs { Page } {
-    let unused: Vec<u8> = []
-    island.ops.clear()
-    let _ = island.settle(true, on, draw, mut unused)
-    if !island.ops.is_empty() { Page.patch(island.ops.to_vec()) }
+priv fn redraw(mut island: page.Host<State>) needs { Page } {
+    Page.patch(page.render(mut island, app(), State {}))
+}
+
+priv fn app() -> web.App<u64, Msg, u64> {
+    web.App.from("page", page.init, draw_page, page.route<State, Msg>)
+}
+
+priv fn draw_page(slot: u64, mut v: web.View<Msg>) {
+    let model = std.hot.box_take<page.Model<State, Msg>>(slot)
+    draw(model.state, mut v)
+    std.hot.box_put(slot, move model)
 }
