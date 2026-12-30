@@ -16,7 +16,7 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
    `allow_ffi` lets the layer call its JavaScript file, which you add in step 3.
 
-2. **Choose OPFS** in the functions you export to JavaScript. It applies to everything called inside the block, including your dependencies.
+2. **Provide OPFS** in the functions you export to JavaScript. It applies to everything called inside the block, including your dependencies.
 
    ```blood
    provide { opfs.Fs } {
