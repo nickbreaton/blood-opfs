@@ -2,6 +2,8 @@
 namespace console
 
 const DATABASE: str = "console.db"
+/// Every tab holds a shared lock on this file. Replacing the database takes an exclusive one.
+const GATE: str = "console.lock"
 
 /// The browser page. `next` pauses Blood until the page sends an event, then
 /// returns the size of its payload.
@@ -21,6 +23,11 @@ priv shareable extern service Page {
     fn wall() -> f64 = "page_wall"
 }
 
+const OTHER_TABS: str = "Close the other tabs using this database, then seed again."
+
+/// How long to wait for another tab to finish with the database.
+const PATIENCE_MS: f64 = 3000.0
+
 /// Runs for as long as the page is open. Swap `opfs.Fs` for `std.sys.MemFs` to
 /// keep the database in memory until refresh.
 @export("run")
@@ -33,12 +40,36 @@ pub fn run() {
         let _ = island.mount(move first, mut unused)
         Page.patch(island.ops.to_vec())
 
-        let size = try std.sys.Fs.stat(DATABASE)
-        let missing = if size is .Ok(stat) { stat.len == 0u64 } else { true }
-        if missing { create_database(mut island) }
+        let gate = std.sys.Fs.open(GATE, .ReadWriteCreate) catch {
+            std.sys.IoError { .. } => {
+                island.state.problem = "This browser did not allow access to its storage."
+                redraw(mut island)
+                return
+            }
+        }
+        defer std.sys.Fs.close_quiet(move gate)
+        if claim(gate) {
+            let size = try std.sys.Fs.stat(DATABASE)
+            let missing = if size is .Ok(stat) { stat.len == 0u64 } else { true }
+            if missing { create_database(mut island) }
+            let _ = share(gate)
+        }
         // Each session ends when the database file has to be replaced or reopened.
-        while true { run_session(mut island) }
+        while true { run_session(mut island, gate) }
     }
+}
+
+/// Makes this the only tab using the database. Otherwise leaves it shared and
+/// returns false, after waiting for any tab that is creating the database.
+priv fn claim(gate: std.os.Fd) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lock(gate, .ExclusiveNonBlocking)) is .Ok(_) { return true }
+    let _ = share(gate)
+    false
+}
+
+/// Without this lock the database still works, but another tab could replace it.
+priv fn share(gate: std.os.Fd) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lock(gate, .Shared)) is .Ok(_)
 }
 
 priv fn create_database(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, Page } {
@@ -61,19 +92,24 @@ priv fn create_database(mut island: web.IslandHost<State, Msg>) needs { std.sys.
 }
 
 /// Keeps one connection open, so transactions and temporary tables work across runs.
-priv fn run_session(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, Page } {
+priv fn run_session(mut island: web.IslandHost<State, Msg>, gate: std.os.Fd) needs { std.sys.Fs, Page } {
     // Trusted skips checking every page on open. Only `seed` creates this file.
-    let db = bsqlite.Database.open_rw_trusted(DATABASE) catch {
+    let db = open_database() catch {
         e => {
             island.state.locked = e == .Busy
-            island.state.problem = if e == .Busy { "It is open in another tab. Close that tab, then try again." } else { bsqlite.error_text(e) }
+            island.state.problem = if e == .Busy { "Another tab is using it. Finish there or close that tab, then try again." } else { bsqlite.error_text(e) }
             redraw(mut island)
             while true {
                 match next_action(mut island) {
                     .Reopen => return
                     .Seed => {
-                        create_database(mut island)
-                        return
+                        if claim(gate) {
+                            create_database(mut island)
+                            let _ = share(gate)
+                            return
+                        }
+                        island.state.problem = OTHER_TABS
+                        redraw(mut island)
                     }
                     _ => (),
                 }
@@ -81,14 +117,44 @@ priv fn run_session(mut island: web.IslandHost<State, Msg>) needs { std.sys.Fs, 
             return
         }
     }
-    let replace = use_database(mut island, mut db)
+    let replace = use_database(mut island, mut db, gate)
     bsqlite.Database.close(move db)
-    if replace { create_database(mut island) }
+    if replace {
+        create_database(mut island)
+        let _ = share(gate)
+    }
 }
 
-/// Returns true when the user asked for a new database.
-priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Database) -> bool needs { std.sys.Fs, Page } {
+priv fn open_database() -> bsqlite.Database needs { std.sys.Fs, Page } fails { bsqlite.Error } {
+    let start = Page.now()
+    while true {
+        match (try bsqlite.Database.open_rw_trusted(DATABASE)) {
+            .Ok(db) => return db,
+            .Err(e) => {
+                if e != .Busy || Page.now() - start > PATIENCE_MS { fail e }
+            }
+        }
+        Page.paint()
+    }
+    fail bsqlite.Error.Busy
+}
+
+/// Like `run_sql`, but gives another tab time to finish writing.
+priv fn run_patiently(mut db: bsqlite.Database, sql: str) -> Output needs { std.sys.Fs, Page } {
+    let start = Page.now()
+    let output = run_sql(mut db, sql)
+    // Waiting cannot help a transaction that is already open.
+    while output.busy && !db.is_in_transaction() && Page.now() - start < PATIENCE_MS {
+        Page.paint()
+        output = run_sql(mut db, sql)
+    }
+    output
+}
+
+/// Returns true, with the gate claimed, when the user asked for a new database.
+priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Database, gate: std.os.Fd) -> bool needs { std.sys.Fs, Page } {
     island.state.problem = ""
+    island.state.opening = false
     refresh(mut island.state, mut db)
     redraw(mut island)
     // A failed write can leave the connection unusable, so open a new one.
@@ -97,7 +163,13 @@ priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Dat
             .None | .Reopen => (),
             .Seed => {
                 let question = "Replace the database with new sample data? Your changes will be lost."
-                if Page.confirm(std.bytes.of_str(question).view_of()) == 1u32 { return true }
+                if Page.confirm(std.bytes.of_str(question).view_of()) == 1u32 {
+                    if claim(gate) { return true }
+                    island.state.ran = "Seed again"
+                    island.state.output = Output { error: OTHER_TABS }
+                    island.state.revision += 1u64
+                    redraw(mut island)
+                }
             }
             .Run => {
                 island.state.running = true
@@ -108,7 +180,7 @@ priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Dat
 
                 db.set_clock_wall_ns(Page.wall().to_i64() * 1_000_000i64)
                 let start = Page.now()
-                island.state.output = run_sql(mut db, island.state.ran)
+                island.state.output = run_patiently(mut db, island.state.ran)
                 island.state.milliseconds = (Page.now() - start).to_u64()
                 island.state.revision += 1u64
                 island.state.running = false
@@ -121,7 +193,7 @@ priv fn use_database(mut island: web.IslandHost<State, Msg>, mut db: bsqlite.Dat
 }
 
 priv fn refresh(mut state: State, mut db: bsqlite.Database) needs { std.sys.Fs } {
-    state.tables = table_names(mut db)
+    if (try table_names(mut db)) is .Ok(names) { state.tables = names }
     if (try std.sys.Fs.stat(DATABASE)) is .Ok(stat) { state.size = stat.len }
 }
 

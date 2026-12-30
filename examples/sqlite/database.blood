@@ -26,6 +26,8 @@ pub struct Output {
     pub script: bool = false,
     pub changes: i64 = 0i64,
     pub error: str = "",
+    /// Another tab had the database locked, and nothing ran.
+    pub busy: bool = false,
 }
 
 pub fn run_sql(mut db: bsqlite.Database, sql: str) -> Output needs { std.sys.Fs } {
@@ -37,7 +39,10 @@ pub fn run_sql(mut db: bsqlite.Database, sql: str) -> Output needs { std.sys.Fs 
         output.script = true
         ran = try run_script(mut db, sql)
     }
-    if ran is .Err(e) { output.error = describe(e, db) }
+    if ran is .Err(e) {
+        output.error = describe(e, db)
+        output.busy = e == .Busy && !output.script
+    }
     output.changes = db.total_changes() - before
     output
 }
@@ -94,9 +99,9 @@ priv fn describe(e: bsqlite.Error, db: bsqlite.Database) -> str {
     if db.last_constraint_kind() is .Some(kind) { "$text: ${std.text.show(kind).replace("ConstraintKind.", "")}" } else { text }
 }
 
-priv fn table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+priv fn table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let names: Vec<str> = []
-    let found = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name") ?? return names
+    let found = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name")?
     for row in found.rows {
         if row.vals[0].as_str() is .Some(name) { names.push(name) }
     }

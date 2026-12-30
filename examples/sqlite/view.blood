@@ -2,7 +2,7 @@
 namespace console
 
 pub fn draw(state: State, mut view: web.View<Msg>) {
-    let ready = !state.seeding && state.problem.is_empty()
+    let ready = !state.opening && !state.seeding && state.problem.is_empty()
     draw_header(state, ready, mut view)
     draw_setup(state, !ready, mut view)
     view.section { view =>
@@ -51,7 +51,7 @@ priv fn draw_setup(state: State, visible: bool, mut view: web.View<Msg>) {
     view.section { view =>
         view.id("empty")
         view.bool_attr("hidden", !visible)
-        view.h1 { view => view.text(if state.seeding { "Creating the database" } else { "Could not open the database" }) }
+        view.h1 { view => view.text(if state.seeding { "Creating the database" } else if state.problem.is_empty() { "Opening the database" } else { "Could not open the database" }) }
         view.p { view =>
             view.class("lede")
             view.role("status")
@@ -68,7 +68,7 @@ priv fn draw_setup(state: State, visible: bool, mut view: web.View<Msg>) {
                 view.aria_hidden()
                 view.text("${grouped(state.seeded_rows)} rows")
             }
-        } else {
+        } else if !state.problem.is_empty() {
             view.button { view =>
                 view.class("primary")
                 view.on_click(if state.locked { Msg.Reopen } else { Msg.Seed })

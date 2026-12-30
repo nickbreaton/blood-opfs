@@ -33,6 +33,8 @@ pub struct State {
     pub running: bool = false,
     /// The results redraw only when this changes.
     pub revision: u64 = 1u64,
+    /// True until the database opens for the first time.
+    pub opening: bool = true,
     pub seeding: bool = false,
     pub seeded_rows: u64 = 0u64,
     /// Why the database could not be opened or seeded.
