@@ -22,46 +22,55 @@ const READ = 1, WRITE = 2, CREATE = 4, EXCLUSIVE = 8, TRUNCATE = 16, APPEND = 32
 // Flags sent by `lock`.
 const LOCK_SHARED = 1, LOCK_EXCLUSIVE = 2, LOCK_NO_WAIT = 4
 
-/**
- * Start a Blood module with `directory` as its `/`.
- *
- * Returns the module's exports. Each exported function returns a promise. Wait
- * for one call to finish before starting the next.
- */
-export async function mount(module, directory, imports = {}) {
-  if (!WebAssembly.Suspending || !WebAssembly.promising) {
-    throw new Error('This browser does not support WebAssembly JSPI.')
+// Keep only the worker alive until its Wasm instance is collected.
+const workers = new FinalizationRegistry(worker => worker.terminate())
+
+export class BloodOpfs {
+  #instance
+
+  attach(instance) {
+    if (this.#instance && this.#instance !== instance) {
+      throw new Error('BloodOpfs is already attached to another instance.')
+    }
+    if (!(instance?.exports?.memory instanceof WebAssembly.Memory)) {
+      throw new TypeError('BloodOpfs requires an exported Wasm memory.')
+    }
+    this.#instance = instance
   }
-  const files = await connect(directory)
-  let memory, output, meta
-  const bytes = (ptr, len) => new Uint8Array(memory.buffer, ptr, len)
-  const env = {
-    ...imports,
-    opfs_request: new WebAssembly.Suspending(async (op, opLen, path, pathLen, data, dataLen, fd, at, len) => {
-      try {
-        const reply = await files.request([
-          decoder.decode(bytes(op, opLen)),
-          decoder.decode(bytes(path, pathLen)),
-          bytes(data, dataLen).slice(), fd, BigInt.asUintN(64, at), BigInt.asUintN(64, len),
-        ])
-        output = reply.output
-        meta = reply.meta
-        return BigInt(reply.result)
-      } catch (error) { return BigInt(statusOf(error)) }
-    }),
-    opfs_take(ptr, len) {
-      bytes(ptr, len).set(output)
-      output = null
-    },
-    opfs_meta(field) {
-      return field === 3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : meta[field]
-    },
+
+  constructor(directory) {
+    if (!WebAssembly.Suspending) throw new Error('This browser does not support WebAssembly JSPI.')
+    let connection, output, meta
+    const bytes = (ptr, len) => new Uint8Array(this.#instance.exports.memory.buffer, ptr, len)
+    const start = async () => {
+      const files = await connect(directory)
+      if (files.worker) workers.register(this.#instance, files.worker)
+      return files
+    }
+    this.env = {
+      opfs_request: new WebAssembly.Suspending(async (op, opLen, path, pathLen, data, dataLen, fd, at, len) => {
+        if (!this.#instance) throw new Error('Call opfs.attach(instance) before accessing OPFS.')
+        const files = await (connection ??= start())
+        try {
+          const reply = await files.request([
+            decoder.decode(bytes(op, opLen)),
+            decoder.decode(bytes(path, pathLen)),
+            bytes(data, dataLen).slice(), fd, BigInt.asUintN(64, at), BigInt.asUintN(64, len),
+          ])
+          output = reply.output
+          meta = reply.meta
+          return BigInt(reply.result)
+        } catch (error) { return BigInt(statusOf(error)) }
+      }),
+      opfs_take(ptr, len) {
+        bytes(ptr, len).set(output)
+        output = null
+      },
+      opfs_meta(field) {
+        return field === 3 ? BigInt(crypto.getRandomValues(new Uint32Array(1))[0]) : meta[field]
+      },
+    }
   }
-  const {exports} = await WebAssembly.instantiate(module, {env})
-  memory = exports.memory
-  exports.__wasm_call_ctors?.()
-  return Object.fromEntries(Object.entries(exports).map(([name, value]) =>
-    [name, typeof value === 'function' ? WebAssembly.promising(value) : value]))
 }
 
 // Starts this file again as a worker, which runs the FileSystem below.
@@ -73,18 +82,29 @@ async function connect(directory) {
     return localFiles(directory)
   }
   const worker = new Worker(import.meta.url, {type: 'module', name: WORKER})
+  let failure
   const waiting = []
   worker.onmessage = ({data}) => waiting.shift().resolve(data)
   worker.onerror = event => {
     event.preventDefault()
-    for (const {reject} of waiting.splice(0)) reject(new Error('The OPFS worker failed: ' + event.message))
+    failure = new Error('The OPFS worker failed: ' + event.message)
+    for (const {reject} of waiting.splice(0)) reject(failure)
   }
   const send = (message, transfer = []) => new Promise((resolve, reject) => {
-    waiting.push({resolve, reject})
+    if (failure) return reject(failure)
     worker.postMessage(message, transfer)
+    waiting.push({resolve, reject})
   })
-  await send(directory)
-  return {request: args => send(args, [args[2].buffer])}
+  try {
+    await send(directory)
+  } catch (error) {
+    worker.terminate()
+    throw error
+  }
+  return {
+    worker,
+    request: args => send(args, [args[2].buffer]),
+  }
 }
 
 function localFiles(directory) {

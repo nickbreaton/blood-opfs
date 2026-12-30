@@ -1,5 +1,5 @@
 import {createHost} from './blood-dom.js'
-import {mount} from './opfs.blood.js'
+import {BloodOpfs} from './opfs.blood.js'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -54,7 +54,13 @@ const imports = {
 const module = await WebAssembly.compileStreaming(fetch('app.wasm'))
 const root = await navigator.storage.getDirectory()
 const directory = await root.getDirectoryHandle('sqlite', {create: true})
-const blood = await mount(module, directory, imports)
+const opfs = new BloodOpfs(directory)
+const instance = await WebAssembly.instantiate(module, {
+  env: {...imports, ...opfs.env},
+})
+opfs.attach(instance)
+const blood = instance.exports
 
 // Blood draws the page, then waits here for events until it closes.
-await blood.run()
+blood.__wasm_call_ctors?.()
+await WebAssembly.promising(blood.run)()

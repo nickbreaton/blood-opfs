@@ -25,16 +25,17 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
    }
    ```
 
-3. **Start your app** with `mount`, which connects Blood to the browser. The directory you pass is what Blood sees as `/`.
+3. **Connect OPFS**. Serve [opfs.blood.js](src/opfs.blood.js) next to your page. Blood sees the directory you pass as `/`.
 
    ```js
-   import { mount } from './opfs.blood.js'
+   import {BloodOpfs} from './opfs.blood.js'
 
-   const app = await mount(module, await navigator.storage.getDirectory())
-   await app.your_function()
+   const opfs = new BloodOpfs(await navigator.storage.getDirectory())
+   const instance = await WebAssembly.instantiate(module, {env: opfs.env})
+   opfs.attach(instance)
    ```
 
-   `module` is your compiled `WebAssembly.Module`. Copy [opfs.blood.js](src/opfs.blood.js) next to your page, and update it whenever you update the package so the two stay compatible. When calling `mount` from a page, serve this file separately from the same origin so it can start as a worker.
+   `module` is your compiled `WebAssembly.Module`.
 
 ## Examples
 
