@@ -43,7 +43,8 @@ export class BloodOpfs {
     let connection, output, meta
     const bytes = (ptr, len) => new Uint8Array(this.#instance.exports.memory.buffer, ptr, len)
     const start = async () => {
-      const files = await connect(directory)
+      const root = directory === undefined ? await navigator.storage.getDirectory() : directory
+      const files = await connect(root)
       if (files.worker) workers.register(this.#instance, files.worker)
       return files
     }

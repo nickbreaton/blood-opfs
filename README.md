@@ -16,22 +16,25 @@ A Blood layer that implements the standard file system service, `std.sys.Fs`, us
 
    `allow_ffi` lets the layer call its JavaScript file, which you add in step 3.
 
-2. **Provide OPFS** in the functions you export to JavaScript. It applies to everything called inside the block, including your dependencies.
+2. **Provide OPFS** in the functions you export to JavaScript.
 
    ```blood
    provide { opfs.Fs } {
        std.sys.Fs.write("hello.txt", std.bytes.of_str("Hello"))?
-       let repo = git.open_bare("my-repo")?
    }
    ```
 
-3. **Connect OPFS**. Serve [opfs.blood.js](src/opfs.blood.js) next to your page. Blood sees the directory you pass as `/`.
+3. **Connect OPFS**. Serve [opfs.blood.js](src/opfs.blood.js) next to your page. Blood uses the OPFS root as `/` by default. Pass a directory handle to `new BloodOpfs(directory)` to use a subdirectory instead.
 
    ```js
-   import {BloodOpfs} from './opfs.blood.js'
+   import { BloodOpfs } from './opfs.blood.js'
 
-   const opfs = new BloodOpfs(await navigator.storage.getDirectory())
-   const instance = await WebAssembly.instantiate(module, {env: opfs.env})
+   const opfs = new BloodOpfs()
+
+   const instance = await WebAssembly.instantiate(module, {
+     env: opfs.env
+   })
+
    opfs.attach(instance)
    ```
 
