@@ -7,8 +7,8 @@ priv fn draw_folder(state: AppState, folder: TreeItem, mut view: web.View<Msg>) 
         if item.is_dir {
             // The browser remembers which folders are open, so keep repositories apart.
             let key = "d:${state.current_id}:${item.path}"
-            view.el("details", key: key) { view =>
-                view.el("summary") { view =>
+            view.details(key: key) { view =>
+                view.summary { view =>
                     view.on_click(Msg.OpenFolder(i))
                     view.text(item.name)
                 }
@@ -16,9 +16,8 @@ priv fn draw_folder(state: AppState, folder: TreeItem, mut view: web.View<Msg>) 
             }
         } else {
             let key = "f:${item.path}"
-            view.el("button", key: key) { view =>
+            view.button_with(key, .OpenFile(i)) { view =>
                 if item.path == state.active_path { view.attr("aria-current", "page") }
-                view.on_click(Msg.OpenFile(i))
                 view.text(item.name)
             }
         }
@@ -156,14 +155,11 @@ priv fn draw_workspace_nav(state: AppState, has_repo: bool, repo: Manifest, mut 
             view.on_click(Msg.Files)
             view.text("‹ Files")
         }
-        view.el("select", label: "Saved repositories") { view =>
+        view.select(label: "Saved repositories") { view =>
             view.value(state.current_id)
-            view.on(web.CHANGE) { ev => .Some(.SelectRepo(ev.value.clone())) }
+            view.on_change { move value => .SelectRepo(move value) }
             for i in 0..state.repos.len() {
-                view.el("option") { view =>
-                    view.attr("value", state.repos[i].id.clone())
-                    view.text(state.repos[i].name.clone())
-                }
+                view.option(state.repos[i].id, state.repos[i].name)
             }
         }
         view.el("button", id: "revision") { view =>
@@ -255,11 +251,9 @@ priv fn draw_workspace(state: AppState, has_repo: bool, repo: Manifest, mut view
 }
 
 priv fn draw_commit_row(mut view: web.View<Msg>, commit: Revision, index: u64, repo: Manifest) {
-    view.el("button", key: commit.oid.clone()) { view =>
-        view.attr("title", commit.oid.clone())
+    view.button_with(commit.oid, .CheckoutCommit(index), title: commit.oid) { view =>
         view.attr("data-oid", commit.oid.clone())
         if commit.oid == repo.sha { view.attr("aria-current", "true") }
-        view.on_click(Msg.CheckoutCommit(index))
         view.code { view => view.text(prefix_text(commit.oid, 8u64)) }
         view.span { view =>
             let prefix = if commit.oid == repo.tip { "Latest · " } else { "" }
@@ -296,7 +290,7 @@ priv fn draw_history_dialog(state: AppState, has_repo: bool, repo: Manifest, mut
         view.attr("data-visible", if state.history_open { "true" } else { "false" })
         view.attr("aria-label", "Commits")
         view.div(id: "historyHead") { view =>
-            view.el("strong") { view =>
+            view.strong { view =>
                 view.text(if has_repo && !repo.branch.is_empty() { repo.branch.clone() } else { "Commits" })
             }
             view.el("button", id: "close") { view =>

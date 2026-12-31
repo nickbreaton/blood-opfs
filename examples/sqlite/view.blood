@@ -77,7 +77,7 @@ priv fn draw_nav(state: State, mut view: web.View<Msg>) {
             view.on_click(Msg.Tables)
             view.text("‹ Tables")
         }
-        view.el("strong") { view => view.text(DATABASE) }
+        view.strong { view => view.text(DATABASE) }
         view.span { view =>
             view.class("dim")
             view.text(megabytes(state.size))
@@ -94,10 +94,7 @@ priv fn draw_sidebar(state: State, mut view: web.View<Msg>) {
     view.aside(label: "Tables") { view =>
         view.h2 { view => view.text("Tables") }
         for i in 0..state.tables.len() {
-            view.el("button", key: state.tables[i].clone()) { view =>
-                view.on_click(Msg.OpenTable(i))
-                view.text(state.tables[i].clone())
-            }
+            view.button(state.tables[i], state.tables[i], .OpenTable(i))
         }
     }
 }
@@ -153,22 +150,22 @@ priv fn finished_message(output: Output) -> str {
 }
 
 priv fn draw_table(output: Output, mut view: web.View<Msg>) {
-    view.el("table") { view =>
-        view.el("thead") { view =>
-            view.el("tr") { view =>
+    view.table { view =>
+        view.thead { view =>
+            view.tr { view =>
                 for name in output.columns {
-                    view.el("th") { view =>
+                    view.th { view =>
                         view.attr("scope", "col")
                         view.text(name)
                     }
                 }
             }
         }
-        view.el("tbody") { view =>
+        view.tbody { view =>
             for row in output.rows {
-                view.el("tr") { view =>
+                view.tr { view =>
                     for cell in row {
-                        view.el("td") { view =>
+                        view.td { view =>
                             match cell.kind {
                                 .Null => view.class("null"),
                                 .Number => view.class("number"),
