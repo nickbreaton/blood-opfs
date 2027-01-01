@@ -7,7 +7,7 @@ Package {
             name: "web",
             source: .Git {
                 url: "https://github.com/anomalyco/blood-web.git",
-                rev: "423c15a8ccf97de23b2a6db472fd9088d42d9a9e",
+                rev: "8c85c3e72a82c64792a0ede1a312526b9948f596",
                 path: "pkg/web",
             },
             caps: [],
